@@ -1,0 +1,16 @@
+# --- Local de OpenCode / apoyo: NUNCA se sube ---
+AGENTS.md
+Memory.md
+production/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- Sistema / varios ---
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
