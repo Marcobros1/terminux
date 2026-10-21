@@ -9,6 +9,10 @@ __pycache__/
 .venv/
 venv/
 
+# --- Rust ---
+target/
+*.pdb
+
 # --- Sistema / varios ---
 *.log
 Thumbs.db

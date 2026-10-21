@@ -9,6 +9,15 @@ ya tomadas, defectos conocidos y comprobaciones que ya pasan.
 > o el lanzador. Los números de línea de este documento **se desplazan** al editar: navega
 > por los encabezados de sección (`# ---- persistencia`, `# ---- app`, …), no por la línea.
 
+> **Reconstrucción en Rust (2026-10-21):** la app tkinter de este documento es la **base de
+> conocimiento y contrato de referencia**; la nueva app se escribe en `Cargo.toml` + `src\`
+> (`main.rs` · `app.rs` · `ui.rs`) y su plan que manda es `PLAN-RECONSTRUCCION.md`.
+> **Estado: hito M0 completado y verificado** — overlay Win32 sin bordes, siempre encima,
+> translúcido (alfa por píxel vía `UpdateLayeredWindow`; `softbuffer` descartado por no soportar
+> alfa), arrastrable, DPI 150 % nítido, bucle ≤30 fps con pausa si está oculta.
+> **Medidas release: 0,20 % CPU · 24,6 MB RAM · binario 0,80 MB** (app vieja: 110,4 MB ·
+> 2,27 s CPU / 6 s). Pendiente: commit (orden del dueño) y M1.
+
 ---
 
 ## 1. Qué es
