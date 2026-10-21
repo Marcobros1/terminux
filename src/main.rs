@@ -12,9 +12,18 @@ mod ui;
 
 use winit::event_loop::EventLoop;
 
+/// Punto de arranque. Devuelve `Result` para que cualquier fallo de sistema
+/// (sin entorno gráfico, etc.) salga como error en vez de petar sin más.
+/// `Box<dyn Error>` es «un error de cualquier tipo», la forma genérica de
+/// decirlo en Rust.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `?` = si `new` falla, salgo de `main` con ese error (no hace `match`).
     let event_loop = EventLoop::new()?;
     let mut app = app::App::new();
+    // `run_app` entrega el control al bucle de eventos: DESPIERTA con cada
+    // ratonazo, resize o temporizador y llama a `App` (ApplicationHandler).
+    // Esta línea NO vuelve hasta que `event_loop.exit()` se pida dentro de
+    // App: todo el programa vive ahí dentro.
     event_loop.run_app(&mut app)?;
     Ok(())
 }
