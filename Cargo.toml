@@ -1,8 +1,8 @@
 [package]
-name = "amiguito"
+name = "terminux"
 version = "0.1.0"
 edition = "2024"
-description = "Mascota de escritorio con overlay de terminal (reescritura en Rust de amiguito.py)"
+description = "Terminux — The Intelligent Assistant Pet: mascota de escritorio con overlay de terminal (reescritura en Rust de amiguito.py)"
 
 [dependencies]
 fontdue = "0.9.5"

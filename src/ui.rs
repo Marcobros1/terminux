@@ -66,7 +66,7 @@ const FONT_PX: f64 = 16.0;
 /// Atributos de la ventana: sin bordes, siempre encima, translúcida y fija.
 pub fn window_attributes() -> WindowAttributes {
     Window::default_attributes()
-        .with_title("amiguito")
+        .with_title("Terminux")
         // Sin barra de título ni marco: la mascota no tiene cromo de ventana.
         .with_decorations(false)
         // Siempre por encima de las demás ventanas, pero sin robar el foco.
@@ -139,7 +139,7 @@ fn font_candidates() -> &'static [&'static str] {
 /// consola y `eprintln!` terminaría el proceso con un panic.
 #[cfg(debug_assertions)]
 pub fn log(message: &str) {
-    eprintln!("amiguito: {message}");
+    eprintln!("terminux: {message}");
 }
 
 /// Versión silenciosa para release (sin consola).
@@ -155,11 +155,11 @@ pub fn fatal(message: &str) {
     //   · `encode_utf16` convierte cada carácter a su código UTF-16;
     //   · `.chain(once(0))` añade un 0 final, que es el «fin de cadena» que
     //     espera C; sin él, el diálogo leería memoria ajena.
-    let text: Vec<u16> = format!("amiguito no ha podido arrancar.\n\n{message}")
+    let text: Vec<u16> = format!("Terminux no ha podido arrancar.\n\n{message}")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let title: Vec<u16> = "amiguito"
+    let title: Vec<u16> = "Terminux"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -522,9 +522,9 @@ fn draw_frame(pixmap: &mut Pixmap, scale: f64, font: Option<&Font>, cursor_on: b
         return;
     };
     let text = if cursor_on {
-        "$ amiguito_"
+        "$ terminux_"
     } else {
-        "$ amiguito"
+        "$ terminux"
     };
     let px = (FONT_PX * scale) as f32;
     // Dónde poner la línea base (la «mesa» sobre la que se apoyan las letras):
