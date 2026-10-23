@@ -9,9 +9,24 @@
 
 use std::mem::size_of;
 
+// Cada bloque de `use` de aquí abajo es una dependencia de Cargo.toml; junto
+// a cada uno va qué aporta (el "por qué" completo, en el plan y en la charla
+// de dependencias; aquí lo justo para leer el fichero solo).
+
+// fontdue -> TEXTO: convierte la fuente del sistema (TTF) en píxeles, glifo a
+// glifo con anti-aliasing. Sin ella el prompt no sería texto, serían huecos.
 use fontdue::{Font, Metrics};
+// raw-window-handle -> PEGAMENTO: estándar para "dame el mango nativo". winit
+// entrega su ventana con este tipo; nosotros del `match` sacamos el HWND.
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+// tiny-skia -> DIBUJO: pinta el panel y mezcla los glifos en CPU (rects, alfa,
+// trazados), sin GPU. Elegida por puro Rust y pequeña (el resto en Cargo.toml).
 use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
+// windows-sys -> WIN32 CRUDO: firmas de las funciones de Windows que winit no
+// cubre (DIB de esta misma función, CreateDIBSection…). "sys" = FFI directo
+// sin manta de seguridad -> de ahí los `unsafe` de este fichero. En Cargo.toml
+// solo se activa en `cfg(windows)` y con 3 features: únicamente esas familias
+// de la API, no las miles que acumula Win32.
 use windows_sys::Win32::Foundation::{GetLastError, HWND, POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -22,6 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, MB_ICONERROR, MB_OK, MessageBoxW, SetWindowLongPtrW, ULW_ALPHA,
     UpdateLayeredWindow, WS_EX_LAYERED,
 };
+// winit -> VENTANA Y EVENTOS (su porqué está en app.rs, arriba del todo): aquí
+// solo usamos sus tipos de medida (dpi), monitor y ventana.
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowAttributes, WindowLevel};
@@ -100,8 +117,8 @@ pub fn load_font() -> Option<Font> {
     // que produce `Some`. Dentro del bucle, `?` sobre un `Option` significa
     // «si esto es None, salgo de ESTA iteración con None y pruebo el siguiente».
     font_candidates().iter().find_map(|path| {
-        let bytes = std::fs::read(path).ok()?; // lectura fallida → None → siguiente
-        Font::from_bytes(bytes, fontdue::FontSettings::default()).ok() // archivo corrupto → None
+        let bytes = std::fs::read(path).ok()?; // lectura fallida -> None -> siguiente
+        Font::from_bytes(bytes, fontdue::FontSettings::default()).ok() // archivo corrupto -> None
     })
 }
 
@@ -208,8 +225,8 @@ impl Overlay {
     /// (Windows conserva el píxel ya dibujado), así que moverla no la ensucia.
     pub fn redraw(&mut self, window: &Window, cursor_on: bool) -> Result<bool, String> {
         // ¿Nada que hacer? Dos condiciones en una:
-        //   · `dirty` → hay pendiente de pintar (arranque o resize);
-        //   · `Some(cursor_on) == shown_cursor` → el cursor de pantalla ya es
+        //   · `dirty` -> hay pendiente de pintar (arranque o resize);
+        //   · `Some(cursor_on) == shown_cursor` -> el cursor de pantalla ya es
         //     el que toca, así que el fotograma sería idéntico al anterior.
         // En ese caso se devuelve `false` sin tocar nada: es el ahorro de CPU.
         if !self.dirty && Some(cursor_on) == self.shown_cursor {
@@ -468,7 +485,7 @@ fn swizzle_bgra(destination: &mut [u32], rgba: &[u8]) {
         // Armar el entero u32 a mano: cada `<< n` desplaza un byte a su sitio
         // (alfa al 4.º byte, rojo al 3.º…). En memoria little-endian eso se
         // guarda como B, G, R, A — exactamente el orden que pide el DIB.
-        //   Ejemplo: alpha=40, red=10, green=20, blue=30 → 0x280A141E
+        //   Ejemplo: alpha=40, red=10, green=20, blue=30 -> 0x280A141E
         *pixel = u32::from(*alpha) << 24
             | u32::from(*red) << 16
             | u32::from(*green) << 8
@@ -511,8 +528,8 @@ fn draw_frame(pixmap: &mut Pixmap, scale: f64, font: Option<&Font>, cursor_on: b
     };
     let px = (FONT_PX * scale) as f32;
     // Dónde poner la línea base (la «mesa» sobre la que se apoyan las letras):
-    //   height / 2  → centro exacto de la ventana…
-    //   + px * 0.35 → …bajado un poco, porque los glifos ocupan casi todo
+    //   height / 2  -> centro exacto de la ventana…
+    //   + px * 0.35 -> …bajado un poco, porque los glifos ocupan casi todo
     //     hacia ARRIBA de la baseline y solo las colas bajan. Sin ese ajuste
     //     el texto se vería desplgado hacia arriba (centrado matemático, no
     //     óptico).
@@ -551,7 +568,7 @@ fn draw_text(
         // Ojo con los ejes: fontdue mide Y hacia ARRIBA como en matemáticas y
         // el pixmap hacia ABAJO como en filas de una imagen. Esta resta invierte
         // ese eje: borde superior = baseline − (altura total del glifo).
-        //   Ejemplo 'A' con px=16: ymin ≈ 0, height ≈ 12 → top = baseline − 12.
+        //   Ejemplo 'A' con px=16: ymin ≈ 0, height ≈ 12 -> top = baseline − 12.
         let top = baseline_y.round() as i32 - (metrics.ymin + metrics.height as i32);
         // `xmin` es cuánto sobresale el glifo a la izquierda de su origen (las
         // itálicas o letras como 'j' tienen margen; casi siempre es 0).
@@ -625,7 +642,7 @@ mod tests {
     fn swizzle_ordena_bgra() {
         let mut destination = [0u32; 1];
         swizzle_bgra(&mut destination, &[10, 20, 30, 40]);
-        // 0x280A141E se guarda en memoria como 1E 14 0A 28 → B,G,R,A ✓.
+        // 0x280A141E se guarda en memoria como 1E 14 0A 28 -> B,G,R,A ✓.
         assert_eq!(destination[0], 0x280A_141E);
     }
 
