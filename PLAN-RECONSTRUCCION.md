@@ -1,5 +1,7 @@
-# PLAN-RECONSTRUCCION.md — amiguito en Rust
+# PLAN-RECONSTRUCCION.md — Terminux (antes «amiguito») en Rust
 
+> **Nombre de la app desde 2026-10-23: `Terminux — The Intelligent Assistant Pet`**
+> (binario `terminux.exe`; «amiguito» queda solo como nombre histórico del proyecto legacy).
 > Vigente desde **2026-10-21** · **offline-first desde 2026-10-21**.
 > Fuente de comportamiento: `IDEAS A APLICAR v2.md` (§0-§116).
 > Este documento manda sobre **CÓMO** se reconstruye; v2 manda sobre **QUÉ** debe hacer.

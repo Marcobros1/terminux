@@ -44,17 +44,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
-name = "amiguito"
-version = "0.1.0"
-dependencies = [
- "fontdue",
- "raw-window-handle",
- "tiny-skia 0.12.0",
- "windows-sys 0.61.2",
- "winit",
-]
-
-[[package]]
 name = "android-activity"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1276,6 +1265,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "terminux"
+version = "0.1.0"
+dependencies = [
+ "fontdue",
+ "raw-window-handle",
+ "tiny-skia 0.12.0",
+ "windows-sys 0.61.2",
+ "winit",
 ]
 
 [[package]]
