@@ -82,7 +82,8 @@ mi-amiguito\
 ├── src\
 │   ├── main.rs        M0 — arranque + event loop de winit (fino)
 │   ├── app.rs         M0 — estado global `App` + canal de eventos (fuente única de verdad)
-│   ├── ui.rs          M0 — ventana + dibujo (tiny-skia/fontdue) + chrome + chat + pie
+│   ├── ui.rs          M0/M1 — maquinaria: ventana + DIB + presentación + Scene (anti-repintado)
+│   ├── draw.rs        M1 — pintura: chrome + muñeco + burbuja + texto (salió de ui.rs, §2)
 │   ├── pet.rs         M1 — el muñeco: estados, animación, dibujo
 │   ├── persona.rs     M1 — banco de frases + tono (§0.1)
 │   ├── watch.rs       M2 — notify + debounce + permisos + resumen de lo observado
@@ -129,13 +130,14 @@ mi-amiguito\
 - [ ] `cargo test` verde (aunque aún haya pocos)
 
 ### M1 — El muñeco + pinta de terminal
-- [ ] Muñeco **procedimental** (vectorial, cero imágenes) con estados: idle · escribiendo ·
+- [x] Muñeco **procedimental** (vectorial, cero imágenes) con estados: idle · escribiendo ·
       pensando · durmiendo — transiciones y parpadeo
-- [ ] Chrome terminal: barra `$ amiguito`, fondo semitransparente, texto monoespaciado,
+- [x] Chrome terminal: barra `$ terminux`, fondo semitransparente, texto monoespaciado,
       cursor parpadeante
-- [ ] Arrastre por la barra; posición recordada (`state.json`, geometría)
-- [ ] `persona.rs` con las primeras frases (saludo, fallo, avance) — trato §0.1, **sin red**
-- [ ] Vista por píxeles real (no por captura cacheada — trampa ya mordida)
+- [x] Arrastre por la barra (el cuerpo NO arrastra); posición recordada
+      (`%APPDATA%\Terminux\state.json`, geometría — JSON escrito a mano, sin serde hasta M5)
+- [x] `persona.rs` con las primeras frases (saludo, fallo, avance) — trato §0.1, **sin red**
+- [x] Vista por píxeles real (no por captura cacheada — trampa ya mordida)
 
 ### M2 — Ojos (watcher de ficheros) *(adelantado: el cerebro local se alimenta de aquí)*
 - [ ] `notify` sobre la **raíz aprobada**, debounce ~300 ms → estados `viendo: X` / `editaste Y`

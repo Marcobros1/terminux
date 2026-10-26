@@ -8,6 +8,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod draw;
+mod persona;
+mod pet;
 mod ui;
 
 use winit::event_loop::EventLoop;

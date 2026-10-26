@@ -1,9 +1,9 @@
 //! Estado global de la app y bucle de eventos (winit).
 //!
 //! `App` es la única fuente de verdad del estado (sin singletons ni globales
-//! sueltos): aquí viven la ventana, el lienzo y el presupuesto de fotogramas.
-//! Cuando en M2 llegue el observador de ficheros, su canal de eventos se
-//! conectará a este mismo `App`.
+//! sueltos): aquí viven la ventana, el lienzo, el presupuesto de fotogramas,
+//! el muñeco, su personalidad y la burbuja de diálogo. Cuando en M2 llegue el
+//! observador de ficheros, su canal de eventos se conectará a este mismo `App`.
 
 // Medimos el tiempo con std::time para no pasar de 30 fps: cada fotograma se
 // evalúa como muy pronto 33,3 ms después del anterior, y mientras tanto el
@@ -15,10 +15,14 @@ use std::time::{Duration, Instant};
 // nativas y traduce los mensajes del sistema operativo en eventos que entiende
 // Rust: sin ella habría que escribir código Win32 a mano por cada plataforma.
 use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{Window, WindowId};
 
+use crate::draw::{self, Scene};
+use crate::persona::{Moment, Persona};
+use crate::pet::Pet;
 use crate::ui::{self, Overlay};
 
 /// Tope de fotogramas por segundo: 30 FPS basta para parpadeos suaves y es el
@@ -43,6 +47,20 @@ const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / MAX_FPS);
 /// indica en qué mitad del ciclo estamos.
 const BLINK_PERIOD: Duration = Duration::from_millis(500);
 
+/// Cuánto dura el saludo de arranque en la burbuja antes de apagarse.
+const GREETING_MS: Duration = Duration::from_secs(6);
+
+/// Burbuja de diálogo: un texto con hora de caducidad.
+///
+/// La caducidad vive AQUÍ y no en `persona.rs` porque es decisión de interfaz
+/// (cuánto se ve), no de personalidad (qué se dice).
+struct Bubble {
+    /// Texto que se muestra (viene de `Persona::phrase`).
+    text: String,
+    /// Instante en el que deja de verse; antes de él, la burbuja está viva.
+    until: Instant,
+}
+
 /// Estado completo de la aplicación.
 pub struct App {
     /// Ventana overlay; `None` hasta que `resumed` la crea.
@@ -55,6 +73,18 @@ pub struct App {
     started: Instant,
     /// El evento `Occluded` dice que la ventana está tapada.
     occluded: bool,
+    /// Personalidad local: bancos de frases con rotación anti-repetición.
+    persona: Persona,
+    /// El muñeco: estados, parpadeo y animación.
+    pet: Pet,
+    /// Burbuja actual del muñeco; `None` = está en silencio.
+    bubble: Option<Bubble>,
+    /// Última posición del ratón dentro de la ventana, en píxeles lógicos.
+    ///
+    /// winit reparte el ratón en dos eventos (`CursorMoved` para dónde está,
+    /// `MouseInput` para el clic) sin casarlos, así que el clic se mira contra
+    /// la última posición conocida: es lo mismo que hace cualquier toolkit.
+    cursor: (f64, f64),
     /// Recuento de fps de las builds de debug: prueba visible del tope.
     /// `#[cfg(debug_assertions)]` = "este campo solo existe en builds de
     /// debug": el código de depuración desaparece por completo del binario
@@ -66,12 +96,17 @@ pub struct App {
 impl App {
     /// Crea el estado vacío; la ventana se abre en `resumed` (así lo exige winit).
     pub fn new() -> Self {
+        let now = Instant::now();
         Self {
             window: None,
             overlay: None,
             budget: FrameBudget::new(FRAME_INTERVAL),
-            started: Instant::now(),
+            started: now,
             occluded: false,
+            persona: Persona::new(),
+            pet: Pet::new(now),
+            bubble: None,
+            cursor: (0.0, 0.0),
             #[cfg(debug_assertions)]
             fps: FpsLog::new(),
         }
@@ -97,25 +132,48 @@ impl App {
                 .is_some_and(|window| window.is_minimized().unwrap_or(false))
     }
 
-    /// Evalúa un fotograma del presupuesto: renderiza y presenta solo si algo
-    /// ha cambiado desde el anterior; no hace nada si la ventana está oculta
-    /// (con la ventana minimizada la posición que reporta Windows es basura).
+    /// Evalúa un fotograma del presupuesto: renderiza y presenta solo si la
+    /// escena ha cambiado desde la anterior; no hace nada si la ventana está
+    /// oculta (con la ventana minimizada la posición que reporta Windows es basura).
     fn redraw(&mut self) {
         if self.is_hidden() {
             return;
         }
+        let now = Instant::now();
+        // El muñeco revisa su reloj: si lleva demasiado rato sin actividad,
+        // se duerme (y su animación cambia sola; la burbuja no).
+        self.pet.auto_sleep(now);
+        // La burbuja caducada desaparece: se apaga sola, sin temporizador
+        // externo (comprobarlo en cada fotograma es baratísimo).
+        if let Some(bubble) = &self.bubble
+            && now >= bubble.until
+        {
+            self.bubble = None;
+        }
+
         // ¿El cursor del terminal debe estar encendido ahora? `as_millis()`
         // devuelve los ms desde el arranque; el resto con 2×500 ms alterna:
         // 0-499 → encendido, 500-999 → apagado, vuelve a empezar.
         let half = BLINK_PERIOD.as_millis();
         let cursor_on = self.started.elapsed().as_millis() % (2 * half) < half;
+
+        // La escena de ESTE fotograma: todo lo que define los píxeles, junto.
+        // `Overlay::redraw` la compara con la anterior y, si es igual, no pinta
+        // (ahí está el ahorro de CPU de M0).
+        let scene = Scene {
+            cursor_on,
+            // Fase del muñeco calculada con el reloj del propio muñeco: dos
+            // fotogramas con la misma fase = escena idéntica = sin repintado.
+            pet: self.pet.visual(now),
+            bubble: self.bubble.as_ref().map(|bubble| bubble.text.clone()),
+        };
         // Se piden prestados a la vez dos campos distintos de `self`
         // (`window` y `overlay`): Rust lo permite porque son campos
         // diferentes, pero solo lee uno y muta el otro. `match` sobre el par
         // comprueba que ambos existen antes de usarlos (`None` = aún no
         // arrancaron y salimos sin tocar nada).
         let presented = match (self.window.as_ref(), self.overlay.as_mut()) {
-            (Some(window), Some(overlay)) => match overlay.redraw(window, cursor_on) {
+            (Some(window), Some(overlay)) => match overlay.redraw(window, &scene) {
                 Ok(presented) => presented,
                 Err(error) => {
                     // Un fallo puntual (escritorio bloqueado, cambio de sesión)
@@ -136,6 +194,51 @@ impl App {
         let _ = presented;
         #[cfg(debug_assertions)]
         self.fps.tick(presented);
+    }
+
+    /// El usuario ha pulsado el botón izquierdo en `(x, y)` (píxeles lógicos
+    /// de la ventana). Cualquier clic despierta al muñeco; solo el clic en la
+    /// barra de chrome arrastra la ventana.
+    fn on_click(&mut self, logical_x: f64, logical_y: f64) {
+        let now = Instant::now();
+        // Tocar al muñeco lo despierta si dormía (y le resetea el reloj de
+        // inactividad aunque esté despierto).
+        self.pet.poke(now);
+        // Solo la barra de chrome es zona de arrastre: el resto de la ventana
+        // en M1 no tiene nada que hacer con un clic (M2/M3 añadirán acciones).
+        if !draw::is_drag_zone(logical_x, logical_y, ui::WIDTH) {
+            return;
+        }
+        // Arrastre con el gesto nativo del SO: sin código de ratón a mano.
+        // `drag_window` le dice a Windows "el usuario me arrastra por la
+        // barra de título" aunque no la haya; el SO se encarga del resto.
+        if let Some(window) = self.window.as_ref()
+            && let Err(error) = window.drag_window()
+        {
+            ui::log(&format!("no se pudo arrastrar: {error}"));
+        }
+    }
+
+    /// Guarda posición y rotación de saludos en `state.json` (si es posible).
+    /// Se llama al cerrar: así la próxima vez arranca donde la dejó el dueño
+    /// y saluda con la frase que TOCA (sin esto, cada arranque repetiría la
+    /// primera del banco y el dueño solo vería esa).
+    fn save_geometry(&self) {
+        // `and_then` encadena dos Result: solo si `outer_position` salió bien
+        // se usa su (x, y). Si Windows no sabe dónde está la ventana, no se
+        // guarda nada (mejor no escribir que escribir basura).
+        let Some(position) = self
+            .window
+            .as_ref()
+            .and_then(|window| window.outer_position().ok())
+        else {
+            return;
+        };
+        save_state(&Saved {
+            x: position.x,
+            y: position.y,
+            greeting: self.persona.greeting_index(),
+        });
     }
 }
 
@@ -172,7 +275,16 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        ui::place_bottom_right(&window, event_loop.primary_monitor().as_ref());
+        // ¿La recordamos de la última sesión? Si `state.json` tiene datos
+        // legibles, ahí arranca (y con el saludo que toca); si no (primera
+        // vez, fichero roto…), abajo a la derecha y saludo número uno.
+        match load_state() {
+            Some(saved) => {
+                window.set_outer_position(PhysicalPosition::new(saved.x, saved.y));
+                self.persona.seed_greeting(saved.greeting);
+            }
+            None => ui::place_bottom_right(&window, event_loop.primary_monitor().as_ref()),
+        }
 
         let mut overlay = match Overlay::new(&window) {
             Ok(overlay) => overlay,
@@ -183,10 +295,24 @@ impl ApplicationHandler for App {
             }
         };
 
+        // El saludo de arranque va en la burbuja, así que se prepara ANTES del
+        // primer fotograma: la primera imagen que ve el dueño ya tiene al
+        // muñeco hablándole. `phrase` rota su banco: cada arranque saluda distinto.
+        let now = Instant::now();
+        self.bubble = Some(Bubble {
+            text: self.persona.phrase(Moment::Greeting).to_string(),
+            until: now + GREETING_MS,
+        });
+        let scene = Scene {
+            cursor_on: true, // primer fotograma con cursor encendido (no se nota el parpadeo)
+            pet: self.pet.visual(now),
+            bubble: self.bubble.as_ref().map(|bubble| bubble.text.clone()),
+        };
+
         // Primer fotograma con la ventana aún oculta: si la presentación en
         // capa no funciona, se avisa antes de enseñar nada en pantalla.
         // (`if let Err(e) = ...` = solo entra si hubo error; el Ok se ignora.)
-        if let Err(error) = overlay.redraw(&window, true) {
+        if let Err(error) = overlay.redraw(&window, &scene) {
             ui::fatal(&format!(
                 "no se pudo presentar el primer fotograma: {error}"
             ));
@@ -211,24 +337,39 @@ impl ApplicationHandler for App {
     ) {
         match event {
             // El SO o la app piden cerrar (p. ej. el botón de la barra de tareas).
-            WindowEvent::CloseRequested => event_loop.exit(),
+            // Antes de morir, la posición queda anotada en `state.json`.
+            WindowEvent::CloseRequested => {
+                self.save_geometry();
+                event_loop.exit();
+            }
             // winit dice "ahora toca repintar" (lo pedimos nosotros o el SO).
             WindowEvent::RedrawRequested => self.redraw(),
-            // Botón izquierdo PULSADO (`Pressed`; `..` ignora el resto de
-            // campos como la posición): se activa el arrastre nativo del SO.
+            // Botón izquierdo PULSADO (`Pressed`): decidimos si arrastra
+            // (barra) o solo despierta al muñeco, con la última posición
+            // conocida del ratón (winit no la repite aquí; ver `self.cursor`).
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
-                // Arrastre con el gesto nativo del SO: sin código de ratón a mano.
-                // `drag_window` le dice a Windows "el usuario me arrastra por la
-                // barra de título" aunque no la haya; el SO se encarga del resto.
-                if let Some(window) = self.window.as_ref()
-                    && let Err(error) = window.drag_window()
-                {
-                    ui::log(&format!("no se pudo arrastrar: {error}"));
+                let (logical_x, logical_y) = self.cursor;
+                // La × de la barra CIERRA la app (guardando antes la
+                // geometría), como una ventana de verdad. Se comprueba
+                // ANTES de la zona de arrastre: la × está dentro de la
+                // barra y el clic más cercano al borde gana.
+                if draw::is_close_zone(logical_x, logical_y, ui::WIDTH) {
+                    self.save_geometry();
+                    event_loop.exit();
+                    return;
                 }
+                self.on_click(logical_x, logical_y);
+            }
+            // El ratón se mueve dentro de la ventana: se anota su posición
+            // (en píxeles FÍSICOS; el clic la divide por la escala 1.5 al
+            // 150 % para compararla con el diseño lógico de `draw.rs`).
+            WindowEvent::CursorMoved { position, .. } => {
+                let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                self.cursor = (position.x / scale, position.y / scale);
             }
             // Cambió el tamaño físico (p. ej. el usuario mueve la ventana a otra
             // pantalla con otra escala DPI: 150 % → 100 %).
@@ -253,7 +394,7 @@ impl ApplicationHandler for App {
                     "ventana visible: reanudando"
                 });
             }
-            _ => {} // teclado, rueda del ratón…: M0 no hace nada con ello
+            _ => {} // teclado, rueda del ratón…: M1 no hace nada con ello
         }
     }
 
@@ -285,6 +426,91 @@ impl ApplicationHandler for App {
         // un evento, lo que pase primero).
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.budget.next_deadline(now)));
     }
+}
+
+// ── Geometría recordada (`%APPDATA%\Terminux\state.json`) ─────────────────
+//
+// M1 escribe el JSON A MANO (un `format!` y un parseo de dos números) en vez
+// de traer serde: son 2 campos y una llamada. serde llega en M5, cuando haya
+// configuración de verdad que serializar (KISS/YAGNI: no se paga un
+// generador de código por dos enteros).
+
+/// Carpeta de datos de la app en `%APPDATA%` (si la variable existe).
+fn data_dir() -> Option<std::path::PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(std::path::PathBuf::from(appdata).join("Terminux"))
+}
+
+/// Ruta completa del `state.json` (si hay carpeta de datos).
+fn state_path() -> Option<std::path::PathBuf> {
+    Some(data_dir()?.join("state.json"))
+}
+
+/// Lo que `state.json` recuerda entre sesiones.
+#[derive(Debug, PartialEq)]
+struct Saved {
+    /// Posición de la ventana en píxeles físicos del escritorio.
+    x: i32,
+    y: i32,
+    /// Por dónde debe seguir la rotación de saludos (índice del PRÓXIMO).
+    greeting: usize,
+}
+
+/// Escribe `{"x":…,"y":…,"g":…}` en `state.json`. Cualquier fallo se anota y
+/// se sigue: la posición es un detalle, no un motivo para no poder cerrar.
+fn save_state(saved: &Saved) {
+    let Some(path) = state_path() else {
+        return; // sin `%APPDATA%` no hay dónde recordar (entorno raro)
+    };
+    // `create_dir_all` crea la carpeta y las intermedias; si ya existe, no
+    // pasa nada (el error se ignora y el `write` de abajo lo dirá si hay
+    // un problema de verdad).
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = format!(
+        "{{\"x\":{},\"y\":{},\"g\":{}}}",
+        saved.x, saved.y, saved.greeting
+    );
+    if let Err(error) = std::fs::write(&path, json) {
+        ui::log(&format!("no se pudo guardar la posición: {error}"));
+    }
+}
+
+/// Lee lo guardado; `None` si no existe, no se puede leer o está roto (un
+/// `state.json` corrupto NUNCA impide arrancar: se va a la esquina).
+fn load_state() -> Option<Saved> {
+    let text = std::fs::read_to_string(state_path()?).ok()?;
+    parse_state(&text)
+}
+
+/// Extrae posición y saludo de un texto tipo `{"x":123,"y":456,"g":1}`.
+///
+/// Tolera espacios, orden cualquiera y **faltas** (`g` ausente = 0): un
+/// `state.json` de antes de este campo se lee sin problema. Devuelve `None`
+/// ante cualquier sorpresa grave (`?` sobre `Option`: cada paso fallido sale
+/// con `None`).
+fn parse_state(text: &str) -> Option<Saved> {
+    let x = number_after(text, "\"x\"")?;
+    let y = number_after(text, "\"y\"")?;
+    // El saludo es opcional: sin él (fichero viejo o campo ausente) se
+    // empieza por el primero. `.max(0)` por si un fichero tonto trae -1.
+    let greeting = number_after(text, "\"g\"").unwrap_or(0).max(0) as usize;
+    Some(Saved { x, y, greeting })
+}
+
+/// Busca `key` en el texto y devuelve el primer número entero que hay tras el
+/// `:` siguiente. Los dígitos y el signo `-` se acumulan; cualquier otra
+/// cosa cierra el número (`end`), y si no quedó ninguno, `parse` falla.
+fn number_after(text: &str, key: &str) -> Option<i32> {
+    let start = text.find(key)? + key.len();
+    let rest = text
+        .get(start..)?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit() && c != '-')?;
+    rest[..end].parse().ok()
 }
 
 /// Presupuesto de fotogramas: reparte el tiempo para no pasar del tope de fps.
@@ -369,7 +595,7 @@ impl FpsLog {
         // a 0 o 29). Cada segundo se publica y se reinicia la cuenta.
         if elapsed >= Duration::from_secs(1) {
             eprintln!(
-                "[m0] {:.1} fps de bucle ({} fotogramas presentados)",
+                "[m1] {:.1} fps de bucle ({} fotogramas presentados)",
                 f64::from(self.frames) / elapsed.as_secs_f64(),
                 self.presented
             );
@@ -383,7 +609,7 @@ impl FpsLog {
     fn pause(&mut self, paused: bool) {
         if paused != self.paused {
             eprintln!(
-                "[m0] {}",
+                "[m1] {}",
                 if paused {
                     "pausa: ventana oculta"
                 } else {
@@ -429,5 +655,28 @@ mod tests {
         let late = start + FRAME_INTERVAL * 10;
         assert!(budget.due(late));
         assert!(budget.next_deadline(late) >= late);
+    }
+
+    #[test]
+    fn lee_el_state_json_escrito_a_mano() {
+        // El formato exacto que escribe `save_state`, con un par de
+        // variantes de espaciado que el parseo debe tolerar.
+        let saved = parse_state(r#"{"x":2104,"y":1119,"g":2}"#).expect("debería leerse");
+        assert_eq!((saved.x, saved.y, saved.greeting), (2104, 1119, 2));
+        let spaced = parse_state(r#"{ "x" : -5 , "y" : 0 }"#).expect("debería leerse");
+        assert_eq!((spaced.x, spaced.y, spaced.greeting), (-5, 0, 0));
+        // Sin `g` (fichero de antes de este campo) se usa el saludo 0.
+        let old = parse_state(r#"{"x":10,"y":20}"#).expect("debería leerse");
+        assert_eq!(old.greeting, 0);
+    }
+
+    #[test]
+    fn un_json_corrompido_devuelve_none() {
+        // Un fichero roto NUNCA debe poder romper el arranque: `None` manda
+        // a la esquina por defecto.
+        assert_eq!(parse_state(""), None);
+        assert_eq!(parse_state("basura sin números"), None);
+        assert_eq!(parse_state(r#"{"x":"arriba","y":"abajo"}"#), None);
+        assert_eq!(parse_state(r#"{"x":12}"#), None); // sin y
     }
 }

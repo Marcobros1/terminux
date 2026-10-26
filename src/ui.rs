@@ -1,11 +1,16 @@
-//! Ventana overlay, dibujo (tiny-skia + fontdue) y presentación en capa.
+//! Ventana overlay y presentación en capa (maquinaria Win32 + winit).
 //!
 //! La ventana usa `WS_EX_LAYERED` + `UpdateLayeredWindow`: alfa por píxel en
 //! CPU, sin GPU y sin sombras. Es la ruta elegida porque `softbuffer` no admite
 //! canal alfa (winit #2502, #2960) y la transparencia es requisito del hito.
 //!
-//! Nota de plataforma: M0 solo compila en Windows, porque el presentador es
-//! Win32. Las plataformas restantes añaden su presentador en su propio hito.
+//! **Reparto de responsabilidades (M1):** aquí vive SOLO la maquinaria —
+//! ventana, DIB, presentación y la decisión de cuándo repintar (firma
+//! `Scene`). Lo que se PINTA (panel, chrome, muñeco, burbuja) vive en
+//! `draw.rs`: `ui.rs` pasó de ~665 a ~450 líneas al partirse (plan §2).
+//!
+//! Nota de plataforma: M0/M1 solo compilan en Windows, porque el presentador
+//! es Win32. Las plataformas restantes añaden su presentador en su hito.
 
 use std::mem::size_of;
 
@@ -15,13 +20,13 @@ use std::mem::size_of;
 
 // fontdue -> TEXTO: convierte la fuente del sistema (TTF) en píxeles, glifo a
 // glifo con anti-aliasing. Sin ella el prompt no sería texto, serían huecos.
-use fontdue::{Font, Metrics};
+use fontdue::Font;
 // raw-window-handle -> PEGAMENTO: estándar para "dame el mango nativo". winit
 // entrega su ventana con este tipo; nosotros del `match` sacamos el HWND.
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-// tiny-skia -> DIBUJO: pinta el panel y mezcla los glifos en CPU (rects, alfa,
-// trazados), sin GPU. Elegida por puro Rust y pequeña (el resto en Cargo.toml).
-use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
+// tiny-skia -> DIBUJO: el lienzo (pixmap) donde `draw.rs` pinta en CPU
+// (rects, alfa, trazados), sin GPU. Elegida por puro Rust y pequeña.
+use tiny_skia::{Color, Pixmap};
 // windows-sys -> WIN32 CRUDO: firmas de las funciones de Windows que winit no
 // cubre (DIB de esta misma función, CreateDIBSection…). "sys" = FFI directo
 // sin manta de seguridad -> de ahí los `unsafe` de este fichero. En Cargo.toml
@@ -35,7 +40,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, MB_ICONERROR, MB_OK, MessageBoxW, SetWindowLongPtrW, ULW_ALPHA,
-    UpdateLayeredWindow, WS_EX_LAYERED,
+    UpdateLayeredWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
 };
 // winit -> VENTANA Y EVENTOS (su porqué está en app.rs, arriba del todo): aquí
 // solo usamos sus tipos de medida (dpi), monitor y ventana.
@@ -43,25 +48,25 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowAttributes, WindowLevel};
 
+// La escena (qué pintar este fotograma) se define en `draw.rs`, que es donde
+// se pinta; aquí solo se compara con la anterior para no repintar.
+use crate::draw::Scene;
+
 // ── Medidas del diseño ─────────────────────────────────────────────────────
 //
 // Todas se escriben en PÍXELES LÓGICOS, o sea «a escala 100 %». Es como
 // diseñar en centímetros y no en pulgadas: si el usuario tiene el monitor al
 // 150 %, Windows multiplica después (240 lógicos × 1.5 = 360 físicos). Así el
-// diseño no lleva el 1.5 escrito a mano y en otra pantalla queda igual.
+// diseño no lleva el 1.5 escrito a mano y en otra pantalla queda igual. Las
+// medidas de DENTRO del panel (margen, chrome, burbuja) viven en `draw.rs`.
 
 /// Ancho lógico de la ventana (px al 100 % de escala).
-const WIDTH: f64 = 240.0;
+pub const WIDTH: f64 = 240.0;
 /// Alto lógico de la ventana (px al 100 % de escala).
-const HEIGHT: f64 = 150.0;
-/// Margen lógico entre el borde de la ventana y el panel: las esquinas quedan
-/// con alfa 0 y así se ve la transparencia real del overlay.
-const PANEL_MARGIN: f64 = 10.0;
+pub const HEIGHT: f64 = 150.0;
 /// Margen lógico al borde de la pantalla para colocar la mascota (esquiva la
 /// barra de tareas de abajo).
 const SCREEN_MARGIN: f64 = 64.0;
-/// Tamaño lógico de la fuente del prompt.
-const FONT_PX: f64 = 16.0;
 
 /// Atributos de la ventana: sin bordes, siempre encima, translúcida y fija.
 pub fn window_attributes() -> WindowAttributes {
@@ -188,8 +193,8 @@ pub struct Overlay {
     scale: f64,
     /// El contenido de `pixmap` aún no está en pantalla (arranque o resize).
     dirty: bool,
-    /// Último estado del cursor que sí se presentó; `None` = ninguno todavía.
-    shown_cursor: Option<bool>,
+    /// Última escena que sí se presentó; `None` = ninguna todavía.
+    shown: Option<Scene>,
 }
 
 impl Overlay {
@@ -208,34 +213,30 @@ impl Overlay {
             scale: window.scale_factor(),
             // Recién creado: el pixmap está en blanco y aún no se ha mostrado.
             dirty: true,
-            shown_cursor: None,
+            shown: None,
         })
     }
 
-    /// Renderiza y presenta un fotograma **solo si algo ha cambiado** desde la
-    /// última vez (el cursor de terminal o el tamaño de la ventana). Devuelve
-    /// `true` si presentó: re-presentar una capa idéntica costaría CPU sin que
-    /// nadie lo note. El bucle de 30 fps evalúa y descarta; cuando M1 anime de
-    /// verdad, cada fotograma distinto se presentará dentro del presupuesto.
-    /// Los movimientos de la ventana no hacen falta: los hace el SO.
-    ///
-    /// Por qué existe este «dirty»: medido en M0, presentar la MISMA imagen 30
-    /// veces por segundo costaba 2,73 % de CPU. Con esta guarda solo se paga
-    /// el dibujo cuando de verdad hay cambio: 0,20 %. La ventana se mueve sola
-    /// (Windows conserva el píxel ya dibujado), así que moverla no la ensucia.
-    pub fn redraw(&mut self, window: &Window, cursor_on: bool) -> Result<bool, String> {
+    /// Renderiza y presenta un fotograma **solo si la escena cambió** desde
+    /// la última vez. Devuelve `true` si presentó: re-presentar una capa
+    /// idéntica costaría CPU sin que nadie lo note (medido en M0: 2,73 % ->
+    /// 0,20 % con esta guarda). El bucle de 30 fps evalúa y descarta; la
+    /// animación del muñeco cambia la escena solo cuando su fase binaria
+    /// cambia de verdad. Los movimientos de la ventana no ensucian la escena:
+    /// los píxeles ya dibujados los conserva el SO.
+    pub fn redraw(&mut self, window: &Window, scene: &Scene) -> Result<bool, String> {
         // ¿Nada que hacer? Dos condiciones en una:
         //   · `dirty` -> hay pendiente de pintar (arranque o resize);
-        //   · `Some(cursor_on) == shown_cursor` -> el cursor de pantalla ya es
-        //     el que toca, así que el fotograma sería idéntico al anterior.
+        //   · `shown == Some(scene)` -> en pantalla ya está esta misma escena.
         // En ese caso se devuelve `false` sin tocar nada: es el ahorro de CPU.
-        if !self.dirty && Some(cursor_on) == self.shown_cursor {
+        if !self.dirty && self.shown.as_ref() == Some(scene) {
             return Ok(false);
         }
         // Empezar de cero: borrar todo a alfa 0 (totalmente transparente);
-        // después el panel y el texto se pintan encima.
+        // después el panel, el chrome, el muñeco y la burbuja se pintan
+        // encima (la pintura vive en `draw.rs`).
         self.pixmap.fill(Color::from_rgba8(0, 0, 0, 0));
-        draw_frame(&mut self.pixmap, self.scale, self.font.as_ref(), cursor_on);
+        crate::draw::draw_frame(&mut self.pixmap, self.scale, self.font.as_ref(), scene);
         // Posición ACTUAL de la ventana: Windows necesita saber dónde colocar
         // el fotograma (si no, aparecería en la última posición conocida).
         let position = window
@@ -243,7 +244,7 @@ impl Overlay {
             .map_err(|error| format!("no se pudo leer la posición: {error}"))?;
         self.presenter.present(self.pixmap.data(), position)?;
         self.dirty = false;
-        self.shown_cursor = Some(cursor_on);
+        self.shown = Some(scene.clone());
         Ok(true)
     }
 
@@ -309,11 +310,20 @@ impl LayeredPresenter {
         // `UpdateLayeredWindow` exige el estilo de capa. Si winit ya lo puso
         // (p. ej. al activar el cursor a través), volver a pedirlo no cambia nada.
         unsafe {
-            // Leer el estilo actual, y si le falta WS_EX_LAYERED, añadirlo con
-            // un OR bit a bit (| pone el bit, & comprueba si está).
+            // Leer el estilo actual y asegurar DOS bits:
+            //   · `WS_EX_LAYERED`: obligatorio para `UpdateLayeredWindow`
+            //     (sin él, la API de capa falla);
+            //   · `WS_EX_NOACTIVATE`: la mascota NUNCA roba el foco. Medido
+            //     antes de añadirlo: clicar el cuerpo hacía foreground a
+            //     Terminux = si estabas tecleando en el editor y clicabas al
+            //     muñeco, se perdía el foco y el siguiente tecleo no iba a
+            //     donde esperabas (integridad de tu trabajo). Con este bit,
+            //     el foco se queda donde estaba — como en cualquier overlay.
+            // Se añaden con un OR bit a bit (| pone el bit, & comprueba).
+            let wanted = (WS_EX_LAYERED | WS_EX_NOACTIVATE) as isize;
             let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            if extended & WS_EX_LAYERED as isize == 0 {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, extended | WS_EX_LAYERED as isize);
+            if extended & wanted != wanted {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, extended | wanted);
             }
         }
 
@@ -490,147 +500,6 @@ fn swizzle_bgra(destination: &mut [u32], rgba: &[u8]) {
             | u32::from(*red) << 16
             | u32::from(*green) << 8
             | u32::from(*blue);
-    }
-}
-
-/// Dibuja el contenido de M0: panel de terminal translúcido y su prompt.
-fn draw_frame(pixmap: &mut Pixmap, scale: f64, font: Option<&Font>, cursor_on: bool) {
-    // El pixmap ya está en píxeles FÍSICOS (lo creó winit con el tamaño real
-    // de la ventana), por eso todo lo del diseño se multiplica por `scale`.
-    let width = pixmap.width() as f32;
-    let height = pixmap.height() as f32;
-    // El diseño se piensa en píxeles lógicos y se multiplica por la escala
-    // real (1.5 al 150 %): nadie lleva el 1.5 escrito a mano.
-    let margin = (PANEL_MARGIN * scale) as f32;
-
-    // El panel no llega a las esquinas de la ventana: ahí el alfa queda en 0
-    // y se comprueba que la ventana es translúcida de verdad.
-    if let Some(rect) = Rect::from_xywh(margin, margin, width - 2.0 * margin, height - 2.0 * margin)
-    {
-        let mut paint = Paint::default();
-        // `set_color_rgba8(24, 27, 35, 232)`: negro azulado casi opaco. El alfa
-        // es 232 y no 255 a propósito: deja entrever un 9 % del escritorio y
-        // así el panel parece «estar sobre» la mesa, no recortado.
-        paint.set_color_rgba8(24, 27, 35, 232); // negro de terminal casi opaco
-        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
-    }
-
-    // Prompt de consola: la pinta de terminal completa llega en M1.
-    // `let Some(font) = font else { return }`: si no hubo fuente legible, no
-    // hay texto que dibujar y se sale (el panel solo sigue en pie).
-    let Some(font) = font else {
-        return;
-    };
-    let text = if cursor_on {
-        "$ terminux_"
-    } else {
-        "$ terminux"
-    };
-    let px = (FONT_PX * scale) as f32;
-    // Dónde poner la línea base (la «mesa» sobre la que se apoyan las letras):
-    //   height / 2  -> centro exacto de la ventana…
-    //   + px * 0.35 -> …bajado un poco, porque los glifos ocupan casi todo
-    //     hacia ARRIBA de la baseline y solo las colas bajan. Sin ese ajuste
-    //     el texto se vería desplgado hacia arriba (centrado matemático, no
-    //     óptico).
-    let baseline = height * 0.5 + px * 0.35; // centrado óptico sobre la baseline
-    draw_text(
-        pixmap,
-        font,
-        text,
-        margin + (10.0 * scale) as f32, // 10 px lógicos de aire tras el borde del panel
-        baseline,
-        px,
-        (134, 232, 164), // verde fosforito de terminal
-    );
-}
-
-/// Escribe `text` con la baseline en `baseline_y` (píxeles físicos, y hacia abajo).
-fn draw_text(
-    pixmap: &mut Pixmap,
-    font: &Font,
-    text: &str,
-    x: f32,
-    baseline_y: f32,
-    px: f32,
-    color: (u8, u8, u8),
-) {
-    // El «pen» (cursor de máquina de escribir) avanza carácter a carácter:
-    // cada glifo se pinta donde está el pen y después se mueve su ancho.
-    let mut pen = x;
-    for character in text.chars() {
-        // `rasterize` devuelve: métricas (dónde y cómo es el glifo) y un mapa
-        // de 0-255 de «cuánta tinta» tiene cada píxel del glifo (borrosito en
-        // los bordes = anti-aliasing).
-        let (metrics, coverage) = font.rasterize(character, px);
-        // El bitmap cuelca de la baseline: `ymin` mide el borde inferior hacia
-        // arriba (negativo si el glifo baja de la línea, como las colas de g).
-        // Ojo con los ejes: fontdue mide Y hacia ARRIBA como en matemáticas y
-        // el pixmap hacia ABAJO como en filas de una imagen. Esta resta invierte
-        // ese eje: borde superior = baseline − (altura total del glifo).
-        //   Ejemplo 'A' con px=16: ymin ≈ 0, height ≈ 12 -> top = baseline − 12.
-        let top = baseline_y.round() as i32 - (metrics.ymin + metrics.height as i32);
-        // `xmin` es cuánto sobresale el glifo a la izquierda de su origen (las
-        // itálicas o letras como 'j' tienen margen; casi siempre es 0).
-        let left = pen.round() as i32 + metrics.xmin;
-        blit_glyph(pixmap, left, top, &metrics, &coverage, color);
-        pen += metrics.advance_width; // avanza el pen: la separación entre letras
-    }
-}
-
-/// Pinta la cobertura del glifo sobre los píxeles ya existentes (src-over).
-fn blit_glyph(
-    pixmap: &mut Pixmap,
-    left: i32,
-    top: i32,
-    metrics: &Metrics,
-    coverage: &[u8],
-    color: (u8, u8, u8),
-) {
-    let (red, green, blue) = color;
-    let width = pixmap.width() as i32;
-    let height = pixmap.height() as i32;
-    let data = pixmap.data_mut();
-
-    for row in 0..metrics.height as i32 {
-        let y = top + row;
-        // El glifo puede sobresalir del lienzo (texto muy pegado al borde):
-        // en vez de reventar el índice, se salta esa fila/columna.
-        if !(0..height).contains(&y) {
-            continue;
-        }
-        for column in 0..metrics.width as i32 {
-            let x = left + column;
-            if !(0..width).contains(&x) {
-                continue;
-            }
-            // `coverage` es plano (todos los píxeles seguidos): para entrar en
-            // la fila `row` y columna `column` hay que multiplicar. El ×4 es
-            // porque cada píxel del destino ocupa 4 bytes (R,G,B,A).
-            let alpha = u32::from(coverage[row as usize * metrics.width + column as usize]);
-            if alpha == 0 {
-                continue; // píxel vacío: ni se calcula nada
-            }
-            // src premultiplicado + dst·(1 − alfa); el píxel de destino ya
-            // está premultiplicado, así que se compone sin convertir nada.
-            //
-            // La fómula es una media ponderada: «cuánto del nuevo color y
-            // cuánto del viejo». `alpha` es 0-255, así que /255 es la
-            // fracción. Con alpha=128 sale casi mitad y mitad; con alpha=255,
-            // manda el nuevo color del todo (keep=0) y con 0 no se llega aquí.
-            //   R_nuevo = (R_tinta × alfa + R_fondo × (255−alfa)) / 255
-            let index = (y as usize * width as usize + x as usize) * 4; // fila·ancho+columna, ×4 bytes
-            let keep = 255 - alpha;
-            data[index] =
-                (u32::from(red) * alpha / 255 + u32::from(data[index]) * keep / 255) as u8;
-            data[index + 1] =
-                (u32::from(green) * alpha / 255 + u32::from(data[index + 1]) * keep / 255) as u8;
-            data[index + 2] =
-                (u32::from(blue) * alpha / 255 + u32::from(data[index + 2]) * keep / 255) as u8;
-            // El alfa del destino también se mezcla: la hoja de papel «se
-            // vuelve» opaca donde cae tinta nueva.
-            data[index + 3] = (alpha + u32::from(data[index + 3]) * keep / 255) as u8;
-        }
     }
 }
 
