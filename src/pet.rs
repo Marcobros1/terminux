@@ -1,18 +1,17 @@
-//! El muñeco: máquina de estados + dibujo procedural (cero imágenes).
+//! Máquina de estados y dibujo ASCII del búho, sin imágenes externas.
 //!
-//! `Pet` guarda el estado y el tiempo; `visual()` lo traduce a lo que toca
-//! pintar EN CADA FOTOGRAMA, de forma que la firma solo cambia cuando cambian
-//! píxeles de verdad (el bucle de 30 fps evalúa muchas veces y pinta poquitas).
-//! M1 lo mueve a idle/durmiendo; escribiendo y pensando los activará M2/M3 con
-//! lo que observen (la transición ya está escrita y probada).
+//! `Pet` conserva el estado y sus relojes. `visual()` devuelve solo la fase que
+//! puede cambiar los píxeles, para que `Scene` evite repintados innecesarios.
+//! Los estados `Writing` y `Thinking` quedan preparados para M2/M3.
 
 use fontdue::Font;
 use tiny_skia::Pixmap;
 
-use crate::draw::{draw_text, fill};
+use crate::draw::draw_text;
 
-/// Estados del muñeco. `Copy` = se pasa por valor (es un enum de 4 variantes,
-/// más barato que prestarlo).
+/// Estados visuales del búho y de la actividad que representa.
+///
+/// `Copy` permite incluir el estado en la firma de escena sin moverlo.
 ///
 /// `Writing` y `Thinking` aún no se construyen desde la app: los activará el
 /// observador en M2/M3. Existen ya porque su DIBUJO está escrito y probado
@@ -55,10 +54,10 @@ const BLINK_DUR_MS: u64 = 150;
 const TYPE_MS: u64 = 800;
 /// Cadencia del «z» flotando (Sleeping).
 const ZZZ_MS: u64 = 700;
-/// Sin actividad durante este tiempo -> se duerme.
-const SLEEP_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+/// Sin actividad durante un minuto -> se duerme.
+const SLEEP_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// El muñeco y su reloj interno.
+/// El búho y los relojes que gobiernan sus estados.
 pub struct Pet {
     /// Momento de arranque: de él cuelga el parpadeo (patrón fijo, sin RNG).
     born: std::time::Instant,
@@ -69,7 +68,7 @@ pub struct Pet {
 }
 
 impl Pet {
-    /// Crea el muñeco en reposo, recién «nacido».
+    /// Crea el búho en reposo y empieza sus relojes de actividad.
     pub fn new(now: std::time::Instant) -> Self {
         Self {
             born: now,
@@ -133,30 +132,27 @@ impl Pet {
     }
 }
 
-// ── Dibujo ────────────────────────────────────────────────────────────────
+// Dibujo del búho ASCII.
 //
-// Todo en píxeles LÓGICOS; `fill`/`draw_text` multiplican por la escala.
-// Caja del muñeco: 44 de ancho × 48 de alto (antena + cuerpo + patas).
+// El cuerpo ya no se compone de rectángulos: es el búho ASCII elegido para
+// Terminux. Cada carácter se dibuja con la fuente monoespaciada del sistema,
+// por eso el diseño sigue siendo texto legible y no un asset externo.
 
-/// Ancho lógico de la caja del muñeco.
-const W: f32 = 44.0;
-/// Alto lógico de la caja del muñeco.
-const H: f32 = 48.0;
+/// Ancho lógico de la caja del búho.
+const W: f32 = 48.0;
+/// Alto lógico de la caja del búho (incluye espacio para la `z`).
+const H: f32 = 58.0;
+/// Tamaño lógico de cada carácter del búho.
+const OWL_PX: f32 = 12.0;
+/// Verde de terminal para la cara y sus estados activos.
+const OWL_GREEN: (u8, u8, u8) = (134, 232, 164);
+/// Gris tenue para los ojos cerrados del búho dormido o parpadeando.
+const OWL_SLEEP: (u8, u8, u8) = (110, 150, 124);
 
-/// Paleta (misma familia que el panel: oscuros + verde fosforito).
-const BODY: [u8; 4] = [36, 40, 52, 255];
-const SCREEN: [u8; 4] = [12, 14, 18, 255];
-const EYE_OPEN: [u8; 4] = [134, 232, 164, 255];
-/// El mismo verde de los ojos pero como color SIN alfa, que es lo que pide
-/// `draw_text` (la letra se pinta con src-over, no como relleno).
-const EYE_RGB: (u8, u8, u8) = (134, 232, 164);
-const EYE_CLOSED: [u8; 4] = [86, 132, 106, 255];
-const MOUTH: [u8; 4] = [58, 66, 78, 255];
-const LIMBS: [u8; 4] = [50, 56, 70, 255];
-const ANTENNA_DIM: [u8; 4] = [70, 80, 95, 255];
-
-/// Dibuja el muñeco con la esquina superior izquierda en `origin`
-/// (píxeles físicos ya multiplicados por la escala).
+/// Dibuja el búho ASCII con la esquina superior izquierda en `origin`.
+///
+/// La plantilla permanece fija; el estado solo cambia los ojos y las señales
+/// `z` o `?`, para que la identidad del personaje no cambie al animarlo.
 pub fn draw(
     pixmap: &mut Pixmap,
     scale: f64,
@@ -164,84 +160,58 @@ pub fn draw(
     visual: PetVisual,
     font: Option<&Font>,
 ) {
+    let Some(font) = font else {
+        return;
+    };
+
+    let s = scale as f32;
+    let px = OWL_PX * s;
     let (ox, oy) = origin;
-    // Helper local: rectángulo en coordenadas LÓGICAS relativas al muñeco.
-    // Cada rect son 3 líneas de tiny-skia; con este helper, 1.
-    let mut box_at = |lx: f32, ly: f32, w: f32, h: f32, color: [u8; 4]| {
-        fill(
-            pixmap,
-            ox + lx * scale as f32,
-            oy + ly * scale as f32,
-            w * scale as f32,
-            h * scale as f32,
-            color,
-        );
-    };
-
-    // Antena: tallo + punto. El punto late en verde solo cuando piensa.
-    box_at(21.0, 6.0, 2.0, 6.0, LIMBS);
-    let antenna = if visual.state == PetState::Thinking && visual.phase {
-        EYE_OPEN
+    let blinking = visual.state == PetState::Idle && visual.phase;
+    let eyes = if visual.state == PetState::Sleeping || blinking {
+        "-,-"
+    } else if visual.state == PetState::Writing {
+        "|,|"
+    } else if visual.state == PetState::Thinking {
+        "o,o"
     } else {
-        ANTENNA_DIM
+        "O,O"
     };
-    box_at(19.0, 1.0, 6.0, 5.0, antenna);
+    let color = if visual.state == PetState::Sleeping || blinking {
+        OWL_SLEEP
+    } else {
+        OWL_GREEN
+    };
+    let lines = [" ,_,", &format!("({eyes})"), "(   )", " \" \""];
 
-    // Cuerpo (pared del terminal) y pantalla (la cara).
-    box_at(4.0, 10.0, 36.0, 28.0, BODY);
-    box_at(8.0, 14.0, 28.0, 20.0, SCREEN);
-
-    // Ojos según estado:
-    //  · Idle/Sleeping -> cuadrados abiertos o barras cerradas (parpadeo);
-    //  · Writing -> barras verticales tipo cursor (mirada de tecleo);
-    //  · Thinking -> cuadrados mirando ARRIBA (1 px más arriba).
-    let closed = matches!(
-        (visual.state, visual.phase),
-        (PetState::Idle, true) | (PetState::Sleeping, _)
-    );
-    match visual.state {
-        PetState::Writing => {
-            box_at(14.0, 19.0, 3.0, 7.0, EYE_OPEN);
-            box_at(27.0, 19.0, 3.0, 7.0, EYE_OPEN);
-        }
-        _ if closed => {
-            box_at(13.0, 23.0, 6.0, 2.0, EYE_CLOSED);
-            box_at(25.0, 23.0, 6.0, 2.0, EYE_CLOSED);
-        }
-        _ => {
-            let lift = if visual.state == PetState::Thinking {
-                2.0
-            } else {
-                0.0
-            };
-            box_at(13.0, 20.0 - lift, 6.0, 5.0, EYE_OPEN);
-            box_at(25.0, 20.0 - lift, 6.0, 5.0, EYE_OPEN);
-        }
+    // El avance de una fuente monoespaciada mantiene las cuatro líneas
+    // alineadas; no usamos rectángulos ni una imagen para construir el búho.
+    for (row, line) in lines.iter().enumerate() {
+        let baseline = oy + (row as f32 + 1.0) * px;
+        draw_text(pixmap, font, line, ox, baseline, px, color);
     }
 
-    // Boca fija: un trazo bajo los ojos para que lea como cara.
-    box_at(17.0, 29.0, 10.0, 2.0, MOUTH);
-
-    // Patas.
-    box_at(9.0, 38.0, 7.0, 4.0, LIMBS);
-    box_at(28.0, 38.0, 7.0, 4.0, LIMBS);
-
-    // La «z» del sueño: una letra pequeña que flota arriba a la derecha.
-    // Sin fuente no hay letra (se ve igual el estado: ojos cerrados).
-    if visual.state == PetState::Sleeping
-        && let Some(font) = font
-    {
-        // La fase sube/baja la z un par de píxeles: efecto de flotar.
+    if visual.state == PetState::Sleeping {
+        // La fase mueve la z entre dos alturas, igual que el diseño original.
         let lift = if visual.phase { 2.0 } else { 0.0 };
-        let z_px = 10.0 * scale as f32;
         draw_text(
             pixmap,
             font,
             "z",
-            ox + 34.0 * scale as f32,
-            oy + (8.0 - lift) * scale as f32,
-            z_px,
-            EYE_RGB,
+            ox + 34.0 * s,
+            oy + (10.0 - lift) * s,
+            10.0 * s,
+            OWL_GREEN,
+        );
+    } else if visual.state == PetState::Thinking {
+        draw_text(
+            pixmap,
+            font,
+            "?",
+            ox + 38.0 * s,
+            oy + 14.0 * s,
+            px,
+            OWL_GREEN,
         );
     }
 }
@@ -284,14 +254,14 @@ mod tests {
     fn se_duerme_sin_actividad_y_despierta_al_tocar() {
         let now = std::time::Instant::now();
         let mut pet = Pet::new(now);
-        // A los 4 minutos sigue despierto.
-        pet.auto_sleep(now + Duration::from_secs(240));
+        // Justo antes del minuto sigue despierto.
+        pet.auto_sleep(now + Duration::from_secs(59));
         assert_eq!(pet.state(), PetState::Idle);
-        // A los 6 minutos, ya no.
-        pet.auto_sleep(now + Duration::from_secs(360));
+        // Al cumplir el minuto, se duerme.
+        pet.auto_sleep(now + Duration::from_secs(60));
         assert_eq!(pet.state(), PetState::Sleeping);
         // Un clic lo devuelve a la vida.
-        pet.poke(now + Duration::from_secs(400));
+        pet.poke(now + Duration::from_secs(61));
         assert_eq!(pet.state(), PetState::Idle);
     }
 

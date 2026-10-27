@@ -1,7 +1,7 @@
 //! `terminux` — Terminux, The Intelligent Assistant Pet.
 //!
-//! Reescritura en Rust de `amiguito.py` (el nombre anterior del proyecto). M0:
-//! ventana overlay viva (sin bordes, siempre encima, translúcida, arrastrable).
+//! Reescritura en Rust de `amiguito.py` (el nombre anterior del proyecto).
+//! M0 aporta la ventana overlay; M1 añade el búho ASCII, la personalidad y su estado.
 
 // En release no se abre consola: es una mascota, no una herramienta de terminal.
 // Los mensajes de depuración solo existen en builds de debug (sin windows_subsystem).

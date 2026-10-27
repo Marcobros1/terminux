@@ -1,9 +1,7 @@
-//! Estado global de la app y bucle de eventos (winit).
+//! Estado de la aplicación y bucle de eventos de winit.
 //!
-//! `App` es la única fuente de verdad del estado (sin singletons ni globales
-//! sueltos): aquí viven la ventana, el lienzo, el presupuesto de fotogramas,
-//! el muñeco, su personalidad y la burbuja de diálogo. Cuando en M2 llegue el
-//! observador de ficheros, su canal de eventos se conectará a este mismo `App`.
+//! `App` reúne la ventana, el lienzo, el presupuesto de fotogramas, el búho,
+//! la personalidad y la burbuja. M2 conectará aquí el observador de ficheros.
 
 // Medimos el tiempo con std::time para no pasar de 30 fps: cada fotograma se
 // evalúa como muy pronto 33,3 ms después del anterior, y mientras tanto el
@@ -75,15 +73,14 @@ pub struct App {
     occluded: bool,
     /// Personalidad local: bancos de frases con rotación anti-repetición.
     persona: Persona,
-    /// El muñeco: estados, parpadeo y animación.
+    /// El búho: estados, parpadeo y animación.
     pet: Pet,
-    /// Burbuja actual del muñeco; `None` = está en silencio.
+    /// Burbuja actual del búho; `None` = está en silencio.
     bubble: Option<Bubble>,
     /// Última posición del ratón dentro de la ventana, en píxeles lógicos.
     ///
-    /// winit reparte el ratón en dos eventos (`CursorMoved` para dónde está,
-    /// `MouseInput` para el clic) sin casarlos, así que el clic se mira contra
-    /// la última posición conocida: es lo mismo que hace cualquier toolkit.
+    /// winit entrega posición y clic en eventos distintos; guardamos la última
+    /// posición para que `MouseInput` pueda resolver la zona pulsada.
     cursor: (f64, f64),
     /// Recuento de fps de las builds de debug: prueba visible del tope.
     /// `#[cfg(debug_assertions)]` = "este campo solo existe en builds de
@@ -94,7 +91,7 @@ pub struct App {
 }
 
 impl App {
-    /// Crea el estado vacío; la ventana se abre en `resumed` (así lo exige winit).
+    /// Crea el estado sin ventana; winit la entrega más tarde en `resumed`.
     pub fn new() -> Self {
         let now = Instant::now();
         Self {
@@ -140,8 +137,8 @@ impl App {
             return;
         }
         let now = Instant::now();
-        // El muñeco revisa su reloj: si lleva demasiado rato sin actividad,
-        // se duerme (y su animación cambia sola; la burbuja no).
+        // El búho se duerme tras un minuto sin actividad; su animación sigue
+        // cambiando aunque la burbuja ya haya caducado.
         self.pet.auto_sleep(now);
         // La burbuja caducada desaparece: se apaga sola, sin temporizador
         // externo (comprobarlo en cada fotograma es baratísimo).
@@ -185,8 +182,7 @@ impl App {
             },
             _ => return,
         };
-        // El presupuesto se marca igual aunque no se haya presentado nada: manda
-        // el ritmo del bucle, no el éxito del dibujo.
+        // El ritmo del bucle no debe acelerarse por un error de presentación.
         self.budget.mark(Instant::now());
         // En release no hay contador de fps: solo FpsLog consume este dato.
         // `let _ =` es la forma de decir "sé que no lo uso, no me avises".
@@ -401,8 +397,7 @@ impl ApplicationHandler for App {
     /// Se ejecuta tras procesar cada lote de eventos: aquí se decide cuándo
     /// despierta el bucle la próxima vez. Es el "latido" de la app.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // `let Some(x) = ... else { return }`: si no hay ventana aún, nada que
-        // programar. (Patrón "let-else" de Rust: desempaqueta o sale.)
+        // Antes de crear la ventana no existe ningún plazo que programar.
         let Some(window) = self.window.as_ref() else {
             return;
         };
@@ -428,12 +423,10 @@ impl ApplicationHandler for App {
     }
 }
 
-// ── Geometría recordada (`%APPDATA%\Terminux\state.json`) ─────────────────
+// Persistencia mínima de posición y rotación en `%APPDATA%\Terminux\state.json`.
 //
-// M1 escribe el JSON A MANO (un `format!` y un parseo de dos números) en vez
-// de traer serde: son 2 campos y una llamada. serde llega en M5, cuando haya
-// configuración de verdad que serializar (KISS/YAGNI: no se paga un
-// generador de código por dos enteros).
+// El formato manual mantiene M1 pequeño; serde se reserva para la configuración
+// completa de M5.
 
 /// Carpeta de datos de la app en `%APPDATA%` (si la variable existe).
 fn data_dir() -> Option<std::path::PathBuf> {

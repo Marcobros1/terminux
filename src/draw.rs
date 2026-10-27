@@ -1,5 +1,4 @@
-//! Pintura del overlay: layout de M1 (chrome + muñeco + burbuja) y primitivas
-//! de texto (glifos, envoltura).
+//! Pintura del overlay: chrome, búho ASCII, burbuja y primitivas de texto.
 //!
 //! **Por qué existe este fichero:** `ui.rs` rebasó las ~400 líneas que fija el
 //! plan §2 para partirse por responsabilidad — `ui.rs` se queda con la
@@ -20,7 +19,7 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 use crate::pet::{PetVisual, draw as draw_pet};
 
-// ── Medidas de diseño (lógicas, al 100 % de escala) ───────────────────────
+// Medidas de diseño en píxeles lógicos, antes de aplicar el DPI.
 
 /// Margen entre el borde de la ventana y el panel: las esquinas quedan en
 /// alfa 0 y así se ve que el overlay es translúcido de verdad.
@@ -37,7 +36,7 @@ const CHROME_PAD: f64 = 6.0;
 /// Relleno lógico por dentro de la burbuja.
 const BUBBLE_PAD: f64 = 6.0;
 
-// ── Paleta (misma familia que el muñeco) ──────────────────────────────────
+// Paleta compartida por el chrome, el búho y la burbuja.
 
 /// Fondo del panel: negro de terminal casi opaco (232 deja entrever un 9 % del
 /// escritorio: el panel «está sobre» la mesa, no recortado).
@@ -48,7 +47,7 @@ const CHROME_BG: [u8; 4] = [16, 18, 24, 255];
 const DIVIDER: [u8; 4] = [46, 52, 64, 255];
 /// Verde fosforito de terminal (prompt, ojos, «z»).
 const GREEN: (u8, u8, u8) = (134, 232, 164);
-/// La «×» decorativa de la derecha del chrome (pinta de ventana).
+/// Color de la × en la barra; su comportamiento se resuelve en `app.rs`.
 const CHROME_GLYPH: (u8, u8, u8) = (110, 116, 128);
 /// Borde de la burbuja.
 const BUBBLE_EDGE: [u8; 4] = [72, 80, 100, 255];
@@ -67,9 +66,9 @@ const BUBBLE_TEXT: (u8, u8, u8) = (204, 210, 218);
 pub struct Scene {
     /// ¿El cursor del prompt está encendido en este fotograma?
     pub cursor_on: bool,
-    /// Fotograma de animación del muñeco (estado + fase).
+    /// Fotograma de animación del búho (estado + fase).
     pub pet: PetVisual,
-    /// Texto de la burbuja; `None` = el muñeco está en silencio.
+    /// Texto de la burbuja; `None` = el búho está en silencio.
     pub bubble: Option<String>,
 }
 
@@ -85,8 +84,7 @@ pub fn is_drag_zone(x: f64, y: f64, window_width: f64) -> bool {
     x >= left && x <= right && y >= top && y <= bottom
 }
 
-/// Ancho lógico de la zona de la `×` de cierre (un poco más ancha que el
-/// glifo para dar holgura al clic; vive dentro de la barra de chrome).
+/// Anchura lógica de la zona de cierre, algo mayor que el glifo para facilitar el clic.
 const CLOSE_W: f64 = 22.0;
 
 /// ¿Está el clic lógico `(x, y)` en la `×` de cierre de la barra?
@@ -116,7 +114,7 @@ pub(crate) fn fill(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: [
     }
 }
 
-/// Pinta el fotograma completo del overlay: panel, chrome, muñeco y burbuja.
+/// Pinta un fotograma completo: panel, chrome, búho y burbuja.
 pub fn draw_frame(pixmap: &mut Pixmap, scale: f64, font: Option<&Font>, scene: &Scene) {
     // El pixmap ya está en píxeles FÍSICOS (lo creó winit con el tamaño real),
     // por eso el diseño lógico se multiplica por la escala (1.5 al 150 %).
@@ -130,7 +128,7 @@ pub fn draw_frame(pixmap: &mut Pixmap, scale: f64, font: Option<&Font>, scene: &
     // Panel: no llega a las esquinas (ahí queda alfa 0 = translucidez real).
     fill(pixmap, margin, margin, panel_w, panel_h, PANEL);
 
-    // ── Chrome: barra con el prompt `$ terminux` + cursor parpadeante ─────
+    // Chrome: prompt `$ terminux`, cursor parpadeante y cierre.
     let chrome_h = (CHROME_H * scale) as f32;
     fill(pixmap, margin, margin, panel_w, chrome_h, CHROME_BG);
     // Divisor: 1 px lógico bajo la barra.
@@ -156,8 +154,7 @@ pub fn draw_frame(pixmap: &mut Pixmap, scale: f64, font: Option<&Font>, scene: &
             chrome_px,
             GREEN,
         );
-        // La «×» decorativa de la derecha: da la pinta de ventana sin ser
-        // interactiva (M0 no tiene botones de verdad).
+        // La × comparte posición con la zona de cierre que resuelve `app.rs`.
         draw_text(
             pixmap,
             font,
@@ -169,7 +166,7 @@ pub fn draw_frame(pixmap: &mut Pixmap, scale: f64, font: Option<&Font>, scene: &
         );
     }
 
-    // ── Cuerpo: muñeco a la izquierda, burbuja a la derecha ───────────────
+    // Cuerpo: búho a la izquierda, burbuja a la derecha.
     let body_y = margin + chrome_h + s; // bajo la barra y su divisor
     let body_h = (height - margin) - body_y;
     let pet_w = crate::pet::box_width() * s;
@@ -412,7 +409,7 @@ mod tests {
 
     #[test]
     fn la_barra_de_chrome_es_zona_de_arrastre() {
-        // Barra: y entre 10 y 30 (margen 10 + alto 20), dentro del ancho 240.
+        // La prueba usa el layout actual: margen 10, barra 20 y ventana 240.
         assert!(is_drag_zone(120.0, 20.0, 240.0));
         // Justo en los bordes de la barra: cuenta (los bordes incluidos).
         assert!(is_drag_zone(10.0, 10.0, 240.0));
@@ -425,8 +422,7 @@ mod tests {
 
     #[test]
     fn la_x_de_la_derecha_es_zona_de_cierre() {
-        // La × se pinta en x ≈ 217 (240 − margen 10 − 13) dentro de la barra:
-        // ahí el clic cierra.
+        // El punto central de la zona cae sobre el glifo de cierre.
         assert!(is_close_zone(220.0, 20.0, 240.0));
         // Los bordes de la zona cuentan.
         assert!(is_close_zone(208.0, 10.0, 240.0));

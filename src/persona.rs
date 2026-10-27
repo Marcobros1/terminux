@@ -85,12 +85,9 @@ impl Persona {
         self.greeting
     }
 
-    /// Frase para `moment`, avanzando su rotación.
+    /// Devuelve la frase actual y avanza la rotación de ese momento.
     ///
-    /// La rotación es un contador que sube siempre: al llegar al final del
-    /// banco vuelve a 0 (`% len`). Como los bancos tienen 2+ frases, la
-    /// siguiente NUNCA es la misma que acabas de decir — anti-repetición
-    /// gratis, sin memoria de "cuáles se han usado ya".
+    /// Cada banco gira de forma independiente y vuelve a cero al llegar al final.
     pub fn phrase(&mut self, moment: Moment) -> &'static str {
         match moment {
             Moment::Greeting => next(GREETINGS, &mut self.greeting),
@@ -100,7 +97,7 @@ impl Persona {
     }
 }
 
-// clippy pide `Default` cuando existe `new()` sin argumentos.
+// `Default` permite construir la persona igual que cualquier estado sin parámetros.
 impl Default for Persona {
     fn default() -> Self {
         Self::new()

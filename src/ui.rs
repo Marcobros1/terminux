@@ -4,10 +4,8 @@
 //! CPU, sin GPU y sin sombras. Es la ruta elegida porque `softbuffer` no admite
 //! canal alfa (winit #2502, #2960) y la transparencia es requisito del hito.
 //!
-//! **Reparto de responsabilidades (M1):** aquí vive SOLO la maquinaria —
-//! ventana, DIB, presentación y la decisión de cuándo repintar (firma
-//! `Scene`). Lo que se PINTA (panel, chrome, muñeco, burbuja) vive en
-//! `draw.rs`: `ui.rs` pasó de ~665 a ~450 líneas al partirse (plan §2).
+//! `ui.rs` contiene la maquinaria: ventana, DIB, presentación y la decisión de
+//! cuándo repintar. `draw.rs` contiene el panel, el chrome, el búho y la burbuja.
 //!
 //! Nota de plataforma: M0/M1 solo compilan en Windows, porque el presentador
 //! es Win32. Las plataformas restantes añaden su presentador en su hito.
@@ -52,13 +50,8 @@ use winit::window::{Window, WindowAttributes, WindowLevel};
 // se pinta; aquí solo se compara con la anterior para no repintar.
 use crate::draw::Scene;
 
-// ── Medidas del diseño ─────────────────────────────────────────────────────
-//
-// Todas se escriben en PÍXELES LÓGICOS, o sea «a escala 100 %». Es como
-// diseñar en centímetros y no en pulgadas: si el usuario tiene el monitor al
-// 150 %, Windows multiplica después (240 lógicos × 1.5 = 360 físicos). Así el
-// diseño no lleva el 1.5 escrito a mano y en otra pantalla queda igual. Las
-// medidas de DENTRO del panel (margen, chrome, burbuja) viven en `draw.rs`.
+// Medidas exteriores en píxeles lógicos; Windows las convierte a físicos según DPI.
+// Las medidas internas del panel viven en `draw.rs`.
 
 /// Ancho lógico de la ventana (px al 100 % de escala).
 pub const WIDTH: f64 = 240.0;
@@ -307,8 +300,7 @@ impl LayeredPresenter {
     fn new(window: &Window, size: PhysicalSize<u32>) -> Result<Self, String> {
         let hwnd = hwnd_of(window)?;
 
-        // `UpdateLayeredWindow` exige el estilo de capa. Si winit ya lo puso
-        // (p. ej. al activar el cursor a través), volver a pedirlo no cambia nada.
+        // `UpdateLayeredWindow` necesita el estilo de capa; repetir el OR es inocuo si ya está.
         unsafe {
             // Leer el estilo actual y asegurar DOS bits:
             //   · `WS_EX_LAYERED`: obligatorio para `UpdateLayeredWindow`
