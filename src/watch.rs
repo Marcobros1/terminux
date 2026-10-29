@@ -5,7 +5,10 @@
 
 #![allow(dead_code)] // lo llamará el adaptador de `notify` (Paso 3)
 
-use std::path::{Component, Path};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Extensiones de código y texto que el búho puede comentar (§5.3).
 ///
@@ -117,6 +120,94 @@ fn is_allowed_file_name(lowercase_name: &str) -> bool {
         .and_then(|extension| extension.to_str())
         .unwrap_or("");
     ALLOWED_EXTENSIONS.contains(&extension) && !SENSITIVE_EXTENSIONS.contains(&extension)
+}
+
+/// Tipo de cambio que la interfaz distingue (§6.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChangeKind {
+    Created,
+    Modified,
+    Removed,
+}
+
+/// Cambio ya consolidado, listo para comunicarse a la interfaz.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Change {
+    pub path: PathBuf,
+    pub kind: ChangeKind,
+}
+
+/// Silencio que debe pasar tras el último evento de una ruta antes de emitir (§6.2).
+const QUIET_PERIOD: Duration = Duration::from_millis(300);
+
+/// Tope de una ráfaga continua: se emite aunque el fichero siga cambiando (§12.1).
+const MAX_BURST: Duration = Duration::from_secs(2);
+
+/// Ráfaga en curso de una ruta.
+struct Burst {
+    kind: ChangeKind,
+    first_seen: Instant,
+    last_seen: Instant,
+}
+
+/// Agrupa los eventos de cada ruta en una sola emisión.
+///
+/// El instante llega como parámetro (`now`) para que los tests no duerman y
+/// el reloj real quede en quien llama.
+#[derive(Default)]
+pub struct Debouncer {
+    bursts: HashMap<PathBuf, Burst>,
+}
+
+impl Debouncer {
+    /// Anota un evento de `path` ocurrido en `now`.
+    pub fn record(&mut self, path: PathBuf, kind: ChangeKind, now: Instant) {
+        match self.bursts.entry(path) {
+            Entry::Occupied(mut occupied) => {
+                // Crear y borrar dentro de la misma ráfaga no deja rastro:
+                // el fichero nunca llegó a persistir, así que no se notifica.
+                if occupied.get().kind == ChangeKind::Created && kind == ChangeKind::Removed {
+                    occupied.remove();
+                    return;
+                }
+                let burst = occupied.get_mut();
+                // Un fichero creado en esta ráfaga sigue siendo «nuevo» aunque se
+                // guarde después: la interfaz debe decir «ha aparecido», no «ha cambiado».
+                let keeps_creation =
+                    burst.kind == ChangeKind::Created && kind == ChangeKind::Modified;
+                if !keeps_creation {
+                    burst.kind = kind;
+                }
+                burst.last_seen = now;
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(Burst {
+                    kind,
+                    first_seen: now,
+                    last_seen: now,
+                });
+            }
+        }
+    }
+
+    /// Devuelve y olvida las ráfagas que ya pueden emitirse en `now`.
+    pub fn take_ready(&mut self, now: Instant) -> Vec<Change> {
+        let mut ready = Vec::new();
+        self.bursts.retain(|path, burst| {
+            let is_quiet = now.duration_since(burst.last_seen) >= QUIET_PERIOD;
+            let is_too_long = now.duration_since(burst.first_seen) >= MAX_BURST;
+            if is_quiet || is_too_long {
+                ready.push(Change {
+                    path: path.clone(),
+                    kind: burst.kind,
+                });
+            }
+            // Si la ráfaga sigue activa, se conserva; si se emite por tope,
+            // la siguiente empieza desde cero en el próximo `record`.
+            !(is_quiet || is_too_long)
+        });
+        ready
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +356,153 @@ mod tests {
     fn rechaza_tokenizer_como_falso_positivo_aceptado() {
         // Consecuencia conocida de la regla del fragmento `token` (§5.4).
         assert!(!is_allowed_in_root(r"C:\proyecto\tokenizer.rs"));
+    }
+
+    #[test]
+    fn rafaga_de_cinco_eventos_produce_una_sola_emision_tras_el_silencio() {
+        let start = Instant::now();
+        let mut debouncer = Debouncer::default();
+        let file = PathBuf::from(r"C:\proyecto\a.rs");
+        for ms in [0, 40, 80, 120, 200] {
+            debouncer.record(
+                file.clone(),
+                ChangeKind::Modified,
+                start + Duration::from_millis(ms),
+            );
+        }
+        // 200 ms después del último evento aún no hay 300 ms de silencio.
+        assert!(
+            debouncer
+                .take_ready(start + Duration::from_millis(400))
+                .is_empty()
+        );
+        // 300 ms después del último evento: una única emisión.
+        let ready = debouncer.take_ready(start + Duration::from_millis(500));
+        assert_eq!(
+            ready,
+            vec![Change {
+                path: file,
+                kind: ChangeKind::Modified
+            }]
+        );
+        // Ya emitida, no vuelve a salir.
+        assert!(
+            debouncer
+                .take_ready(start + Duration::from_millis(900))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rafaga_continua_emite_como_maximo_cada_dos_segundos() {
+        let start = Instant::now();
+        let mut debouncer = Debouncer::default();
+        let file = PathBuf::from(r"C:\proyecto\a.rs");
+        // Un evento cada 100 ms durante 2 s: nunca hay silencio, así que el tope manda.
+        for ms in (0..=2_000).step_by(100) {
+            debouncer.record(
+                file.clone(),
+                ChangeKind::Modified,
+                start + Duration::from_millis(ms),
+            );
+        }
+        let first = debouncer.take_ready(start + Duration::from_millis(2_000));
+        assert_eq!(first.len(), 1, "a los 2 s debe salir una notificación");
+        // Justo después, aunque siga cambiando, no hay otra antes de 2 s más.
+        for ms in (2_100..=2_900).step_by(100) {
+            debouncer.record(
+                file.clone(),
+                ChangeKind::Modified,
+                start + Duration::from_millis(ms),
+            );
+        }
+        assert!(
+            debouncer
+                .take_ready(start + Duration::from_millis(2_900))
+                .is_empty()
+        );
+        // La ráfaga nueva empezó en 2.100 ms, así que su tope vence a los 4.100 ms.
+        let second = debouncer.take_ready(start + Duration::from_millis(4_100));
+        assert_eq!(second.len(), 1, "2 s después del inicio de la nueva ráfaga");
+    }
+
+    #[test]
+    fn creado_y_borrado_dentro_de_la_rafaga_no_notifica_nada() {
+        let start = Instant::now();
+        let mut debouncer = Debouncer::default();
+        let file = PathBuf::from(r"C:\proyecto\temp.rs");
+        debouncer.record(file.clone(), ChangeKind::Created, start);
+        debouncer.record(file, ChangeKind::Removed, start + Duration::from_millis(50));
+        assert!(
+            debouncer
+                .take_ready(start + Duration::from_millis(500))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn creado_seguido_de_modificado_sigue_siendo_creado() {
+        let start = Instant::now();
+        let mut debouncer = Debouncer::default();
+        let file = PathBuf::from(r"C:\proyecto\nuevo.rs");
+        debouncer.record(file.clone(), ChangeKind::Created, start);
+        debouncer.record(
+            file.clone(),
+            ChangeKind::Modified,
+            start + Duration::from_millis(100),
+        );
+        let ready = debouncer.take_ready(start + Duration::from_millis(400));
+        assert_eq!(
+            ready,
+            vec![Change {
+                path: file,
+                kind: ChangeKind::Created
+            }]
+        );
+    }
+
+    #[test]
+    fn modificado_seguido_de_borrado_queda_como_borrado() {
+        let start = Instant::now();
+        let mut debouncer = Debouncer::default();
+        let file = PathBuf::from(r"C:\proyecto\viejo.rs");
+        debouncer.record(file.clone(), ChangeKind::Modified, start);
+        debouncer.record(
+            file.clone(),
+            ChangeKind::Removed,
+            start + Duration::from_millis(100),
+        );
+        let ready = debouncer.take_ready(start + Duration::from_millis(400));
+        assert_eq!(
+            ready,
+            vec![Change {
+                path: file,
+                kind: ChangeKind::Removed
+            }]
+        );
+    }
+
+    #[test]
+    fn borrado_seguido_de_creado_queda_como_creado() {
+        let start = Instant::now();
+        let mut debouncer = Debouncer::default();
+        let file = PathBuf::from(r"C:\proyecto\reemplazo.rs");
+        debouncer.record(file.clone(), ChangeKind::Removed, start);
+        debouncer.record(
+            file.clone(),
+            ChangeKind::Created,
+            start + Duration::from_millis(50),
+        );
+        let ready = debouncer.take_ready(start + Duration::from_millis(400));
+        // Aquí solo se gana el último tipo. Comprobar si el fichero existe de verdad
+        // (y, si no, convertirlo en `Removed`) lo hace el adaptador de `notify`, en el Paso 3.
+        assert_eq!(
+            ready,
+            vec![Change {
+                path: file,
+                kind: ChangeKind::Created
+            }]
+        );
     }
 
     #[test]
