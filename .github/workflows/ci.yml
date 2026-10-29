@@ -1,0 +1,35 @@
+# Comprobaciones automáticas de Terminux: se ejecutan en cada push y pull request.
+#
+# Se usa Windows porque `ui.rs` habla con Win32 directamente: en otro sistema
+# el proyecto no compila. Cuando haya soporte para Linux o macOS, este fichero
+# añadirá sus propios runners.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v7
+
+      - name: Instalar Rust estable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Comprobar formato
+        run: cargo fmt -- --check
+
+      - name: Analizar con clippy (avisos como errores)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Ejecutar tests
+        run: cargo test
+
+      - name: Compilar en release
+        run: cargo build --release

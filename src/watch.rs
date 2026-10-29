@@ -210,11 +210,69 @@ impl Debouncer {
     }
 }
 
+/// Traduce un evento de `notify` al tipo que entiende el `Debouncer`.
+///
+/// Devuelve `None` para los eventos que no cambian la existencia ni el
+/// contenido de un fichero (lecturas, otros), para que nunca lleguen a la
+/// interfaz.
+///
+/// Un renombrado llega como dos eventos, uno por ruta: el origen ya no
+/// existe (`Removed`) y el destino aparece (`Created`).
+pub fn change_kind_of(event_kind: &notify::EventKind) -> Option<ChangeKind> {
+    use notify::EventKind;
+    use notify::event::{ModifyKind, RenameMode};
+
+    match event_kind {
+        EventKind::Create(_) => Some(ChangeKind::Created),
+        EventKind::Remove(_) => Some(ChangeKind::Removed),
+        EventKind::Modify(ModifyKind::Name(RenameMode::From)) => Some(ChangeKind::Removed),
+        EventKind::Modify(ModifyKind::Name(RenameMode::To)) => Some(ChangeKind::Created),
+        EventKind::Modify(_) => Some(ChangeKind::Modified),
+        EventKind::Access(_) | EventKind::Any | EventKind::Other => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notify::EventKind;
+    use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind, RenameMode};
 
     const ROOT: &str = r"C:\proyecto";
+
+    #[test]
+    fn traduce_creacion_modificacion_y_borrado() {
+        assert_eq!(
+            change_kind_of(&EventKind::Create(CreateKind::File)),
+            Some(ChangeKind::Created)
+        );
+        assert_eq!(
+            change_kind_of(&EventKind::Modify(ModifyKind::Any)),
+            Some(ChangeKind::Modified)
+        );
+        assert_eq!(
+            change_kind_of(&EventKind::Remove(RemoveKind::File)),
+            Some(ChangeKind::Removed)
+        );
+    }
+
+    #[test]
+    fn renombrado_se_separa_en_borrado_del_origen_y_creacion_del_destino() {
+        assert_eq!(
+            change_kind_of(&EventKind::Modify(ModifyKind::Name(RenameMode::From))),
+            Some(ChangeKind::Removed)
+        );
+        assert_eq!(
+            change_kind_of(&EventKind::Modify(ModifyKind::Name(RenameMode::To))),
+            Some(ChangeKind::Created)
+        );
+    }
+
+    #[test]
+    fn lecturas_y_eventos_desconocidos_no_producen_cambio() {
+        assert_eq!(change_kind_of(&EventKind::Access(AccessKind::Any)), None);
+        assert_eq!(change_kind_of(&EventKind::Any), None);
+    }
 
     /// Comprueba una ruta dentro de `ROOT` que no es un enlace.
     fn is_allowed_in_root(path: &str) -> bool {
