@@ -12,6 +12,7 @@ mod draw;
 mod persona;
 mod pet;
 mod ui;
+mod watch;
 
 use winit::event_loop::EventLoop;
 
