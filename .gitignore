@@ -1,5 +1,4 @@
 # --- Local de OpenCode / apoyo: NUNCA se sube ---
-AGENTS.md
 Memory.md
 production/
 
@@ -18,3 +17,9 @@ target/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Added by setup-proyecto
+.orca/
+.env
+.env.*
+!.env.example
