@@ -5,10 +5,14 @@
 
 #![allow(dead_code)] // lo llamará el adaptador de `notify` (Paso 3)
 
+use notify::Watcher;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
+use winit::event_loop::EventLoopProxy;
 
 /// Extensiones de código y texto que el búho puede comentar (§5.3).
 ///
@@ -230,6 +234,102 @@ pub fn change_kind_of(event_kind: &notify::EventKind) -> Option<ChangeKind> {
         EventKind::Modify(_) => Some(ChangeKind::Modified),
         EventKind::Access(_) | EventKind::Any | EventKind::Other => None,
     }
+}
+
+/// Evento que el observador envía al hilo principal de winit.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum WatchEvent {
+    /// Un fichero admitido cambió dentro de la raíz observada.
+    Changed { path: PathBuf, kind: ChangeKind },
+    /// La raíz observada dejó de existir o dejó de ser accesible.
+    RootLost,
+}
+
+/// Valida que `path` exista y sea una carpeta.
+pub fn check_root(path: &Path) -> Result<PathBuf, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("no se puede acceder a la ruta: {error}"))?;
+    if !metadata.is_dir() {
+        return Err(format!("la ruta no es una carpeta: {}", path.display()));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Anota un evento de `notify` en el `Debouncer` si pasa el filtro de privacidad.
+///
+/// Solo se graban cambios de ficheros (no de carpetas) y nunca enlaces simbólicos.
+fn record_event(root: &Path, debouncer: &mut Debouncer, event: notify::Event, now: Instant) {
+    if let Some(kind) = change_kind_of(&event.kind) {
+        for path in event.paths {
+            let is_symlink = std::fs::symlink_metadata(&path)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_path_allowed(root, &path, is_symlink) {
+                debouncer.record(path, kind, now);
+            }
+        }
+    }
+}
+
+/// Inicia el observador de `root` en un hilo propio.
+///
+/// Los cambios que pasan el filtro de privacidad se envían al hilo principal
+/// de winit a través de `proxy`, como `WatchEvent`. El hilo termina cuando
+/// el canal de eventos se cierra (app finalizada).
+pub fn start(root: PathBuf, proxy: EventLoopProxy<WatchEvent>) -> Result<(), String> {
+    let (event_tx, event_rx) = mpsc::channel();
+
+    thread::spawn(move || -> Result<(), String> {
+        let mut watcher = notify::RecommendedWatcher::new(
+            move |result| {
+                if let Ok(event) = result {
+                    let _ = event_tx.send(event);
+                }
+            },
+            notify::Config::default(),
+        )
+        .map_err(|error| format!("no se pudo crear el observador de ficheros: {error}"))?;
+
+        watcher
+            .watch(&root, notify::RecursiveMode::Recursive)
+            .map_err(|error| format!("no se pudo vigilar la carpeta: {error}"))?;
+
+        let mut debouncer = Debouncer::default();
+
+        loop {
+            let now = Instant::now();
+            let mut got_event = false;
+
+            // Drena los eventos ya recibidos sin bloquear.
+            while let Ok(event) = event_rx.try_recv() {
+                got_event = true;
+                record_event(&root, &mut debouncer, event, now);
+            }
+
+            // Si no hubo nada, espera con tiempo de espera para hacer el
+            // "tick" periódico del debouncer (emitir tras el silencio).
+            if !got_event {
+                match event_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(event) => record_event(&root, &mut debouncer, event, Instant::now()),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+
+            // Emite los cambios que ya pueden comunicarse.
+            let now = Instant::now();
+            for change in debouncer.take_ready(now) {
+                let _ = proxy.send_event(WatchEvent::Changed {
+                    path: change.path,
+                    kind: change.kind,
+                });
+            }
+        }
+
+        Ok(())
+    });
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -571,5 +671,53 @@ mod tests {
             Path::new(r"C:\proyecto\enlace.rs"),
             true
         ));
+    }
+
+    /// Pruebas de integración con directorios temporales reales.
+    mod integration {
+        use super::*;
+
+        /// Crea un directorio temporal único y devuelve su ruta.
+        fn temp_dir() -> PathBuf {
+            let mut dir = std::env::temp_dir();
+            dir.push(format!(
+                "terminux-watch-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("debería crear el directorio temporal");
+            dir
+        }
+
+        #[test]
+        fn check_root_acepta_directorio_temporal_valido() {
+            let dir = temp_dir();
+            let result = check_root(&dir);
+            assert!(result.is_ok(), "debería aceptar un directorio existente");
+            assert_eq!(result.unwrap(), dir);
+            let _ = std::fs::remove_dir(&dir);
+        }
+
+        #[test]
+        fn check_root_rechaza_ruta_inexistente() {
+            let dir = temp_dir();
+            let _ = std::fs::remove_dir(&dir); // borrar para que no exista
+            let result = check_root(&dir);
+            assert!(result.is_err(), "debería rechazar una ruta inexistente");
+        }
+
+        #[test]
+        fn check_root_rechaza_fichero_en_lugar_de_directorio() {
+            let dir = temp_dir();
+            let file = dir.join("un_fichero.txt");
+            std::fs::write(&file, "hola").expect("debería escribir el fichero");
+            let result = check_root(&file);
+            assert!(result.is_err(), "debería rechazar un fichero como raíz");
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_dir(&dir);
+        }
     }
 }
