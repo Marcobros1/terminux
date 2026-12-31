@@ -1,0 +1,9 @@
+{
+  "maxMb": 2,
+  "forbiddenFiles": [],
+  "forbiddenText": [
+    { "pattern": "[A-Za-z]:[\\\\/]Users[\\\\/]", "why": "Ruta personal de usuario en Windows: dato personal que no debe estar en un repo público" },
+    { "pattern": "(^|[^A-Za-z0-9_])/(Users|home)/", "why": "Ruta personal de usuario en macOS o Linux: dato personal que no debe estar en un repo público" }
+  ],
+  "allowLarge": []
+}

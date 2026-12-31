@@ -2,7 +2,7 @@
 
 > **Estado:** especificación de diseño e implementación
 > **Fecha:** 2026-10-02
-> **Proyecto:** `C:\Users\Marco\Documents\Default Project\mi-amiguito\`
+> **Proyecto:** mi-amiguito
 > **Base:** estado real de `amiguito.py` + revisión arquitectónica del proyecto
 > **Objetivo:** evolucionar Amiguito desde un widget de chat con personaje a un compañero de escritorio inteligente, contextual, no intrusivo y capaz de actuar de forma autónoma dentro de límites explícitos.
 
