@@ -1,0 +1,84 @@
+name: Publish
+
+# Publishes only when Marco presses Actions -> Publish -> Run workflow on main. Merging never publishes.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: show what would change without publishing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Did CI pass?
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          GREEN=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$COMMIT&branch=main&status=success" --jq '.workflow_runs | length')
+          if [ "$GREEN" -lt 1 ]; then echo "::error::$COMMIT has no green CI run on main. Not publishing."; exit 1; fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Read the version from Cargo.toml
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$VERSION" ]; then echo "::error::Could not read the version from Cargo.toml"; exit 1; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "artifact=terminux-$VERSION-windows-x64.exe" >> "$GITHUB_OUTPUT"
+      - name: Stop if this version is already out
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+        # Lists every release because looking one up by tag never returns drafts.
+        # A failed lookup stops the job: an error does not mean the version is free.
+        run: |
+          TAG="v$VERSION"
+          RELEASES=$(gh api --paginate "repos/$REPO/releases" --jq '.[].tag_name') || { echo "::error::Could not list the releases. Not publishing."; exit 1; }
+          TAGS=$(gh api --paginate "repos/$REPO/git/matching-refs/tags/$TAG" --jq '.[].ref') || { echo "::error::Could not list the tags. Not publishing."; exit 1; }
+          if grep -qxF "$TAG" <<< "$RELEASES"; then
+            echo "::error::Release $TAG already exists, maybe as a draft. Bump the version in Cargo.toml before publishing again."; exit 1
+          fi
+          if grep -qxF "refs/tags/$TAG" <<< "$TAGS"; then
+            echo "::error::Tag $TAG already exists. Bump the version in Cargo.toml before publishing again."; exit 1
+          fi
+      - name: Build (release)
+        run: cargo build --release
+      - name: Publish or dry run
+        shell: bash
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ARTIFACT: ${{ steps.version.outputs.artifact }}
+        run: |
+          cp "target/release/terminux.exe" "$ARTIFACT"
+          SIZE=$(wc -c < "$ARTIFACT")
+          echo "Version: $VERSION"
+          echo "File: $ARTIFACT"
+          echo "Size: $SIZE bytes"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: no release or tag created."
+          else
+            gh release create "v$VERSION" "$ARTIFACT" --repo "$REPO" --target "$COMMIT" --draft --generate-notes
+          fi
