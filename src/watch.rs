@@ -1,7 +1,8 @@
 //! Filtro de privacidad de la observación de ficheros (M2).
 //!
 //! Decide si una ruta que `notify` menciona puede llegar a la interfaz.
-//! Es lógica pura: no abre ni lee ficheros, solo mira nombres.
+//! No abre ni lee ficheros: mira nombres y, para descartar enlaces,
+//! únicamente sus metadatos (§5.1 y §5.5).
 
 #![allow(dead_code)] // lo llamará el adaptador de `notify` (Paso 3)
 
@@ -220,8 +221,8 @@ impl Debouncer {
 /// primera es el origen, que deja de existir, y la segunda el destino, que aparece.
 /// Este caso no pasa por `change_kind_of` porque necesita saber qué ruta es cuál.
 fn changes_of_event(event: &notify::Event) -> Vec<(PathBuf, ChangeKind)> {
-    use notify::event::{ModifyKind, RenameMode};
     use notify::EventKind;
+    use notify::event::{ModifyKind, RenameMode};
 
     if let EventKind::Modify(ModifyKind::Name(RenameMode::Both)) = event.kind
         && let [origin, target] = event.paths.as_slice()
@@ -232,7 +233,11 @@ fn changes_of_event(event: &notify::Event) -> Vec<(PathBuf, ChangeKind)> {
         ];
     }
     match change_kind_of(&event.kind) {
-        Some(kind) => event.paths.iter().map(|path| (path.clone(), kind)).collect(),
+        Some(kind) => event
+            .paths
+            .iter()
+            .map(|path| (path.clone(), kind))
+            .collect(),
         None => Vec::new(),
     }
 }
@@ -257,6 +262,15 @@ pub fn change_kind_of(event_kind: &notify::EventKind) -> Option<ChangeKind> {
         EventKind::Modify(_) => Some(ChangeKind::Modified),
         EventKind::Access(_) | EventKind::Any | EventKind::Other => None,
     }
+}
+
+/// Evento que el observador envía al hilo principal de winit.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum WatchEvent {
+    /// Un fichero admitido cambió dentro de la raíz observada.
+    Changed { path: PathBuf, kind: ChangeKind },
+    /// La raíz observada dejó de existir o dejó de ser accesible.
+    RootLost,
 }
 
 /// Motivo por el que no se puede observar una carpeta autorizada.
@@ -349,11 +363,25 @@ pub fn start(
 }
 
 /// Rutas de un evento de `notify` que pasan el filtro, con su tipo de cambio.
+///
+/// Antes de filtrar se consulta el metadato de cada ruta: un evento cuyo
+/// camino sea un enlace (o un reparse point como un junction) no llega a la
+/// interfaz, ni siquiera con un nombre admitido (§5.1).
 fn event_changes(root: &Path, event: &notify::Event) -> Vec<(PathBuf, ChangeKind)> {
     changes_of_event(event)
         .into_iter()
-        .filter(|(path, _)| is_path_allowed(root, path, false))
+        .filter(|(path, _)| is_path_allowed(root, path, is_symlink(path)))
         .collect()
+}
+
+/// ¿Es `path` un enlace o un reparse point? Solo se consulta el metadato,
+/// nunca el contenido (§5.5). Si no se puede consultar (por ejemplo, el
+/// fichero ya no existe) no se trata como enlace: un borrado debe seguir
+/// notificándose.
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 impl Drop for Watcher {
@@ -590,11 +618,40 @@ mod tests {
             .add_path(target.clone());
         assert_eq!(
             event_changes(Path::new(ROOT), &event),
-            vec![
-                (origin, ChangeKind::Removed),
-                (target, ChangeKind::Created),
-            ]
+            vec![(origin, ChangeKind::Removed), (target, ChangeKind::Created),]
         );
+    }
+
+    #[test]
+    fn ignora_un_enlace_dentro_de_la_raiz() {
+        // Un junction (`mklink /J`) no necesita permisos de administrador y
+        // Windows también lo reporta como enlace. Su nombre pasa el filtro de
+        // nombres, pero §5.1 prohíbe seguir enlaces: el evento no debe llegar
+        // a la interfaz ni con nombre admitido.
+        let folder = TempFolder::new("enlace");
+        let target = TempFolder::new("enlace-destino");
+        let link = folder.path.join("enlace.rs");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                link.to_string_lossy().as_ref(),
+                target.path.to_string_lossy().as_ref(),
+            ])
+            .status()
+            .expect("puede ejecutarse mklink");
+        assert!(status.success(), "mklink falló: {status}");
+
+        let event = notify::Event::new(EventKind::Create(CreateKind::File)).add_path(link.clone());
+        let changes = event_changes(&folder.path, &event);
+        assert!(
+            changes.is_empty(),
+            "llegó un cambio por el enlace: {changes:?}"
+        );
+
+        // Se retira el enlace antes de borrar las carpetas temporales.
+        std::fs::remove_dir(&link).expect("borrar el enlace");
     }
 
     #[test]
