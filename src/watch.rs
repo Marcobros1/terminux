@@ -1,13 +1,18 @@
 //! Filtro de privacidad de la observación de ficheros (M2).
 //!
 //! Decide si una ruta que `notify` menciona puede llegar a la interfaz.
-//! Es lógica pura: no abre ni lee ficheros, solo mira nombres.
+//! No abre ni lee ficheros: mira nombres y, para descartar enlaces,
+//! únicamente sus metadatos (§5.1 y §5.5).
 
 #![allow(dead_code)] // lo llamará el adaptador de `notify` (Paso 3)
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Extensiones de código y texto que el búho puede comentar (§5.3).
@@ -210,6 +215,33 @@ impl Debouncer {
     }
 }
 
+/// Rutas de un evento de `notify` con el tipo que les corresponde.
+///
+/// Un renombrado puede llegar en un solo evento con dos rutas (`Both`): la
+/// primera es el origen, que deja de existir, y la segunda el destino, que aparece.
+/// Este caso no pasa por `change_kind_of` porque necesita saber qué ruta es cuál.
+fn changes_of_event(event: &notify::Event) -> Vec<(PathBuf, ChangeKind)> {
+    use notify::EventKind;
+    use notify::event::{ModifyKind, RenameMode};
+
+    if let EventKind::Modify(ModifyKind::Name(RenameMode::Both)) = event.kind
+        && let [origin, target] = event.paths.as_slice()
+    {
+        return vec![
+            (origin.clone(), ChangeKind::Removed),
+            (target.clone(), ChangeKind::Created),
+        ];
+    }
+    match change_kind_of(&event.kind) {
+        Some(kind) => event
+            .paths
+            .iter()
+            .map(|path| (path.clone(), kind))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 /// Traduce un evento de `notify` al tipo que entiende el `Debouncer`.
 ///
 /// Devuelve `None` para los eventos que no cambian la existencia ni el
@@ -232,13 +264,321 @@ pub fn change_kind_of(event_kind: &notify::EventKind) -> Option<ChangeKind> {
     }
 }
 
+/// Evento que el observador envía al hilo principal de winit.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum WatchEvent {
+    /// Un fichero admitido cambió dentro de la raíz observada.
+    Changed { path: PathBuf, kind: ChangeKind },
+    /// La raíz observada dejó de existir o dejó de ser accesible.
+    RootLost,
+}
+
+/// Motivo por el que no se puede observar una carpeta autorizada.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RootProblem {
+    /// La ruta no existe.
+    Missing,
+    /// La ruta existe pero es un fichero, no una carpeta.
+    NotAFolder,
+}
+
+/// Comprueba que `root` puede observarse antes de arrancar `notify`.
+///
+/// Usa solo metadatos: no abre ni lee nada. Un enlace simbólico se trata
+/// como no válido, porque §5.1 prohíbe seguirlos.
+pub fn check_root(root: &Path) -> Result<(), RootProblem> {
+    let metadata = std::fs::symlink_metadata(root).map_err(|_| RootProblem::Missing)?;
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        Ok(())
+    } else {
+        Err(RootProblem::NotAFolder)
+    }
+}
+
+/// Por qué no puede arrancar la observación.
+#[derive(Debug)]
+pub enum WatchError {
+    /// La raíz autorizada no existe o no es una carpeta.
+    RootInvalid(RootProblem),
+    /// `notify` no pudo empezar a observar la carpeta.
+    Backend(notify::Error),
+    /// No se pudo crear el hilo que agrupa los eventos.
+    Thread(std::io::Error),
+}
+
+/// Observación activa de una raíz. Mientras exista, llegan cambios; al soltarla
+/// se detiene el hilo de agrupación y `notify` deja de avisar.
+pub struct Watcher {
+    _notify_watcher: notify::RecommendedWatcher,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+/// Empieza a observar `root` (recursivamente) y entrega cada cambio consolidado a `on_change`.
+pub fn start(
+    root: &Path,
+    mut on_change: impl FnMut(Change) + Send + 'static,
+) -> Result<Watcher, WatchError> {
+    check_root(root).map_err(WatchError::RootInvalid)?;
+
+    // `notify` entrega sus eventos en su propio hilo, por este canal.
+    let (event_sender, event_receiver) = mpsc::channel::<notify::Result<notify::Event>>();
+    let mut notify_watcher = notify::recommended_watcher(move |event| {
+        let _ = event_sender.send(event);
+    })
+    .map_err(WatchError::Backend)?;
+    notify::Watcher::watch(&mut notify_watcher, root, notify::RecursiveMode::Recursive)
+        .map_err(WatchError::Backend)?;
+
+    let root_owned = root.to_path_buf();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_worker = Arc::clone(&stop);
+    let worker = std::thread::Builder::new()
+        .name("terminux-watch".into())
+        .spawn(move || {
+            let mut debouncer = Debouncer::default();
+            while !stop_for_worker.load(Ordering::Relaxed) {
+                // Espera un evento como mucho 50 ms: así el hilo ve `stop` pronto.
+                match event_receiver.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Ok(event)) => {
+                        for (path, kind) in event_changes(&root_owned, &event) {
+                            debouncer.record(path, kind, Instant::now());
+                        }
+                    }
+                    Ok(Err(_)) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                for change in debouncer.take_ready(Instant::now()) {
+                    on_change(change);
+                }
+            }
+        })
+        .map_err(WatchError::Thread)?;
+
+    Ok(Watcher {
+        _notify_watcher: notify_watcher,
+        stop,
+        worker: Some(worker),
+    })
+}
+
+/// Rutas de un evento de `notify` que pasan el filtro, con su tipo de cambio.
+///
+/// Antes de filtrar se consulta el metadato de cada ruta: un evento cuyo
+/// camino sea un enlace (o un reparse point como un junction) no llega a la
+/// interfaz, ni siquiera con un nombre admitido (§5.1).
+fn event_changes(root: &Path, event: &notify::Event) -> Vec<(PathBuf, ChangeKind)> {
+    changes_of_event(event)
+        .into_iter()
+        .filter(|(path, _)| is_path_allowed(root, path, is_symlink(path)))
+        .collect()
+}
+
+/// ¿Es `path` un enlace o un reparse point? Solo se consulta el metadato,
+/// nunca el contenido (§5.5). Si no se puede consultar (por ejemplo, el
+/// fichero ya no existe) no se trata como enlace: un borrado debe seguir
+/// notificándose.
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        // Primero se pide la parada, luego se espera al hilo para no dejarlo vivo.
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use notify::EventKind;
     use notify::event::{AccessKind, CreateKind, ModifyKind, RemoveKind, RenameMode};
+    use std::sync::mpsc::Receiver;
 
     const ROOT: &str = r"C:\proyecto";
+
+    /// Carpeta temporal única que se borra al salir, pase lo que pase en el test.
+    /// Se usa solo la biblioteca estándar: así no hace falta una crate extra.
+    struct TempFolder {
+        path: PathBuf,
+    }
+
+    impl TempFolder {
+        fn new(name: &str) -> Self {
+            let unique = format!(
+                "terminux-test-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let path = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&path).expect("crear carpeta temporal");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Espera hasta 5 s a que llegue el cambio exacto y devuelve todo lo recibido.
+    /// No exige una secuencia fija: `notify` puede repetir o reordenar eventos.
+    fn wait_for(changes: &Receiver<Change>, path: &Path, kind: ChangeKind) -> Vec<Change> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match changes.recv_timeout(remaining) {
+                Ok(change) => {
+                    let is_match = change.path == path && change.kind == kind;
+                    received.push(change);
+                    if is_match {
+                        return received;
+                    }
+                }
+                Err(_) => panic!(
+                    "no llegó {kind:?} para {}. Recibido: {received:?}",
+                    path.display()
+                ),
+            }
+        }
+    }
+
+    /// Arranca la observación de `folder` y devuelve el canal por el que llegan los cambios.
+    ///
+    /// Espera un momento antes de devolverla: `notify` tarda en quedar listo
+    /// para avisar. Si el test toca el disco antes, sus primeros cambios se pierden.
+    fn watch_folder(folder: &Path) -> (Watcher, Receiver<Change>) {
+        let (sender, receiver) = mpsc::channel();
+        let watcher = start(folder, move |change| {
+            let _ = sender.send(change);
+        })
+        .expect("la carpeta temporal debe poder observarse");
+        std::thread::sleep(Duration::from_millis(300));
+        (watcher, receiver)
+    }
+
+    #[test]
+    fn no_arranca_si_la_carpeta_no_existe() {
+        let folder = TempFolder::new("arranque-invalido");
+        let missing = folder.path.join("no-existe");
+        let result = start(&missing, |_| {});
+        assert!(matches!(
+            result,
+            Err(WatchError::RootInvalid(RootProblem::Missing))
+        ));
+    }
+
+    #[test]
+    fn notifica_un_fichero_recien_creado() {
+        let folder = TempFolder::new("crear");
+        let (_watcher, changes) = watch_folder(&folder.path);
+        let file = folder.path.join("main.rs");
+        std::fs::write(&file, "fn main() {}").expect("crear fichero");
+        wait_for(&changes, &file, ChangeKind::Created);
+    }
+
+    #[test]
+    fn notifica_una_modificacion_de_un_fichero_existente() {
+        let folder = TempFolder::new("modificar");
+        let file = folder.path.join("main.rs");
+        std::fs::write(&file, "fn main() {}").expect("crear fichero");
+        let (_watcher, changes) = watch_folder(&folder.path);
+        std::fs::write(&file, "fn main() { println!(\"hola\"); }").expect("modificar fichero");
+        wait_for(&changes, &file, ChangeKind::Modified);
+    }
+
+    #[test]
+    fn notifica_el_borrado_de_un_fichero() {
+        let folder = TempFolder::new("borrar");
+        let file = folder.path.join("main.rs");
+        std::fs::write(&file, "fn main() {}").expect("crear fichero");
+        let (_watcher, changes) = watch_folder(&folder.path);
+        std::fs::remove_file(&file).expect("borrar fichero");
+        wait_for(&changes, &file, ChangeKind::Removed);
+    }
+
+    #[test]
+    fn un_renombrado_se_notifica_como_borrado_del_origen_y_creado_el_destino() {
+        let folder = TempFolder::new("renombrar");
+        let before = folder.path.join("antes.rs");
+        let after = folder.path.join("despues.rs");
+        let (_watcher, changes) = watch_folder(&folder.path);
+        std::fs::write(&before, "fn main() {}").expect("crear fichero");
+        // Cada paso se espera antes de dar el siguiente. Si la creación y el
+        // renombrado caen dentro de la misma ventana de 300 ms, el debouncer
+        // los agrupa como una sola ráfaga y el resultado depende del orden de
+        // llegada: eso es correcto, pero no es lo que este test quiere probar.
+        wait_for(&changes, &before, ChangeKind::Created);
+        std::fs::rename(&before, &after).expect("renombrar fichero");
+        wait_for(&changes, &before, ChangeKind::Removed);
+        wait_for(&changes, &after, ChangeKind::Created);
+    }
+
+    #[test]
+    fn nunca_notifica_secretos_ni_carpetas_excluidas() {
+        let folder = TempFolder::new("privacidad");
+        std::fs::create_dir(folder.path.join("target")).expect("crear carpeta excluida");
+        let (_watcher, changes) = watch_folder(&folder.path);
+        std::fs::write(folder.path.join(".env"), "CLAVE=secreta").expect("crear secreto");
+        std::fs::write(folder.path.join("target").join("x.rs"), "").expect("crear excluido");
+        let visible = folder.path.join("ok.rs");
+        std::fs::write(&visible, "fn main() {}").expect("crear fichero visible");
+        // Esperamos al fichero visible para saber que `notify` ya procesó los demás.
+        // Después revisamos TODO lo que haya llegado, no solo lo buscado: así un
+        // secreto que llegue antes o después del visible también se detecta.
+        wait_for(&changes, &visible, ChangeKind::Created);
+        let prohibited: Vec<Change> = changes
+            .try_iter()
+            .filter(|change| {
+                let text = change.path.to_string_lossy();
+                text.contains(".env") || text.contains("target")
+            })
+            .collect();
+        assert!(
+            prohibited.is_empty(),
+            "llegó un cambio prohibido: {prohibited:?}"
+        );
+    }
+
+    #[test]
+    fn soltar_el_observador_cierra_el_hilo() {
+        let folder = TempFolder::new("cerrar");
+        let (watcher, _changes) = watch_folder(&folder.path);
+        // Si el cierre no terminara, este `drop` bloquearía el test.
+        drop(watcher);
+    }
+
+    #[test]
+    fn carpeta_existente_es_valida_como_raiz() {
+        let folder = TempFolder::new("raiz-valida");
+        assert_eq!(check_root(&folder.path), Ok(()));
+    }
+
+    #[test]
+    fn ruta_inexistente_no_es_raiz_valida() {
+        let folder = TempFolder::new("raiz-inexistente");
+        let missing = folder.path.join("no-existe");
+        assert_eq!(check_root(&missing), Err(RootProblem::Missing));
+    }
+
+    #[test]
+    fn un_fichero_no_es_raiz_valida() {
+        let folder = TempFolder::new("raiz-fichero");
+        let file = folder.path.join("a.rs");
+        std::fs::write(&file, "fn main() {}").expect("crear fichero");
+        assert_eq!(check_root(&file), Err(RootProblem::NotAFolder));
+    }
 
     #[test]
     fn traduce_creacion_modificacion_y_borrado() {
@@ -266,6 +606,52 @@ mod tests {
             change_kind_of(&EventKind::Modify(ModifyKind::Name(RenameMode::To))),
             Some(ChangeKind::Created)
         );
+    }
+
+    #[test]
+    fn renombrado_en_un_solo_evento_produce_borrado_del_origen_y_creado_del_destino() {
+        // Un único evento con las dos rutas: el origen se borra y el destino aparece.
+        let origin = PathBuf::from(r"C:\proyecto\antes.rs");
+        let target = PathBuf::from(r"C:\proyecto\despues.rs");
+        let event = notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(origin.clone())
+            .add_path(target.clone());
+        assert_eq!(
+            event_changes(Path::new(ROOT), &event),
+            vec![(origin, ChangeKind::Removed), (target, ChangeKind::Created),]
+        );
+    }
+
+    #[test]
+    fn ignora_un_enlace_dentro_de_la_raiz() {
+        // Un junction (`mklink /J`) no necesita permisos de administrador y
+        // Windows también lo reporta como enlace. Su nombre pasa el filtro de
+        // nombres, pero §5.1 prohíbe seguir enlaces: el evento no debe llegar
+        // a la interfaz ni con nombre admitido.
+        let folder = TempFolder::new("enlace");
+        let target = TempFolder::new("enlace-destino");
+        let link = folder.path.join("enlace.rs");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                link.to_string_lossy().as_ref(),
+                target.path.to_string_lossy().as_ref(),
+            ])
+            .status()
+            .expect("puede ejecutarse mklink");
+        assert!(status.success(), "mklink falló: {status}");
+
+        let event = notify::Event::new(EventKind::Create(CreateKind::File)).add_path(link.clone());
+        let changes = event_changes(&folder.path, &event);
+        assert!(
+            changes.is_empty(),
+            "llegó un cambio por el enlace: {changes:?}"
+        );
+
+        // Se retira el enlace antes de borrar las carpetas temporales.
+        std::fs::remove_dir(&link).expect("borrar el enlace");
     }
 
     #[test]

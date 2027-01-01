@@ -1,12 +1,13 @@
 //! Estado de la aplicación y bucle de eventos de winit.
 //!
 //! `App` reúne la ventana, el lienzo, el presupuesto de fotogramas, el búho,
-//! la personalidad y la burbuja. M2 conectará aquí el observador de ficheros.
+//! la personalidad, la burbuja y el observador de ficheros (`--watch-root`).
 
 // Medimos el tiempo con std::time para no pasar de 30 fps: cada fotograma se
 // evalúa como muy pronto 33,3 ms después del anterior, y mientras tanto el
 // bucle duerme (WaitUntil) en vez de girar a CPU. Sin este tope el bucle
 // repintaría cada vez que Windows lo despierte.
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 // winit es la librería multiplataforma (Windows/Linux/Mac) que crea las ventanas
@@ -15,13 +16,14 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 use crate::draw::{self, Scene};
 use crate::persona::{Moment, Persona};
-use crate::pet::Pet;
+use crate::pet::{Pet, PetState};
 use crate::ui::{self, Overlay};
+use crate::watch::{self, ChangeKind, WatchEvent};
 
 /// Tope de fotogramas por segundo: 30 FPS basta para parpadeos suaves y es el
 /// criterio del hito — el bucle nunca debe ir más rápido. Usamos `u64` para poder
@@ -47,6 +49,19 @@ const BLINK_PERIOD: Duration = Duration::from_millis(500);
 
 /// Cuánto dura el saludo de arranque en la burbuja antes de apagarse.
 const GREETING_MS: Duration = Duration::from_secs(6);
+
+/// Cuánto dura una frase de reacción (cambio de fichero o aviso de ruta).
+const BUBBLE_MS: Duration = Duration::from_secs(6);
+
+/// Cooldown entre reacciones verbales a cambios de fichero.
+const VERBAL_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Cuánto permanece el búho en `Writing` tras un cambio de fichero.
+const WRITING_MS: Duration = Duration::from_secs(3);
+
+/// Aviso de una ruta inválida o perdida (§3.2, §3.3).
+const ROOT_LOST_PHRASE: &str =
+    "Ya no encuentro la carpeta que me diste. Revisa la ruta y vuelve a abrirme con --watch-root.";
 
 /// Burbuja de diálogo: un texto con hora de caducidad.
 ///
@@ -77,6 +92,18 @@ pub struct App {
     pet: Pet,
     /// Burbuja actual del búho; `None` = está en silencio.
     bubble: Option<Bubble>,
+    /// Observación activa de la carpeta autorizada; `None` si no se pasó
+    /// `--watch-root`. Mientras exista, el hilo de `watch` envía cambios por
+    /// el proxy; al soltarse, la observación se detiene.
+    watcher: Option<watch::Watcher>,
+    /// Raíz pedida con `--watch-root`; `resumed` la consume al arrancar.
+    watch_root: Option<PathBuf>,
+    /// Proxy por el que el hilo del observador avisa a este hilo de winit.
+    watch_proxy: Option<EventLoopProxy<WatchEvent>>,
+    /// Momento de la última reacción verbal: cooldown entre frases.
+    last_verbal: Option<Instant>,
+    /// Hasta cuándo el búho permanece en `Writing` tras un cambio.
+    writing_until: Option<Instant>,
     /// Última posición del ratón dentro de la ventana, en píxeles lógicos.
     ///
     /// winit entrega posición y clic en eventos distintos; guardamos la última
@@ -103,10 +130,25 @@ impl App {
             persona: Persona::new(),
             pet: Pet::new(now),
             bubble: None,
+            watcher: None,
+            watch_root: None,
+            watch_proxy: None,
+            last_verbal: None,
+            writing_until: None,
             cursor: (0.0, 0.0),
             #[cfg(debug_assertions)]
             fps: FpsLog::new(),
         }
+    }
+
+    /// Establece la raíz de observación pedida con `--watch-root`.
+    pub fn set_watch_root(&mut self, root: Option<PathBuf>) {
+        self.watch_root = root;
+    }
+
+    /// Establece el proxy por el que el observador manda eventos a winit.
+    pub fn set_watch_proxy(&mut self, proxy: EventLoopProxy<WatchEvent>) {
+        self.watch_proxy = Some(proxy);
     }
 
     /// ¿Hay que dejar de pintar porque la ventana no se ve?
@@ -140,6 +182,15 @@ impl App {
         // El búho se duerme tras un minuto sin actividad; su animación sigue
         // cambiando aunque la burbuja ya haya caducado.
         self.pet.auto_sleep(now);
+        // Pasados los 3 s de Writing, volver a Idle: el tecleo parpadeante para.
+        if let Some(until) = self.writing_until
+            && now >= until
+        {
+            self.writing_until = None;
+            if self.pet.state() == PetState::Writing {
+                self.pet.set_state(PetState::Idle, now);
+            }
+        }
         // La burbuja caducada desaparece: se apaga sola, sin temporizador
         // externo (comprobarlo en cada fotograma es baratísimo).
         if let Some(bubble) = &self.bubble
@@ -215,6 +266,95 @@ impl App {
         }
     }
 
+    /// Reacciona a un cambio de fichero observado: estado Writing y frase
+    /// en la burbuja (§7).
+    ///
+    /// Reglas (§12.1): cooldown de 10 s entre reacciones verbales; si la
+    /// burbuja ya tiene texto no se interrumpe y el cambio se descarta; un
+    /// cambio despierta al búho si dormía.
+    pub fn on_file_changed(&mut self, path: &Path, kind: ChangeKind) {
+        let now = Instant::now();
+
+        // Cooldown de 10 s entre reacciones verbales.
+        if let Some(last) = self.last_verbal
+            && now.duration_since(last) < VERBAL_COOLDOWN
+        {
+            return;
+        }
+
+        // Burbuja ocupada (saludo u otro aviso): no se interrumpe.
+        if self.bubble.is_some() {
+            return;
+        }
+
+        // Un cambio despierta al búho si dormía.
+        self.pet.poke(now);
+
+        // Pasa a Writing durante 3 s; `redraw` lo devuelve a Idle al caducar.
+        self.pet.set_state(PetState::Writing, now);
+        self.writing_until = Some(now + WRITING_MS);
+        self.last_verbal = Some(now);
+
+        // Frase según el tipo de cambio; solo el nombre, nunca la ruta (§5.5).
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("ese fichero");
+        let phrase = match kind {
+            ChangeKind::Created => format!("Nuevo en el proyecto: {name}. Lo he anotado."),
+            ChangeKind::Modified => format!("Has guardado {name}. Lo he visto."),
+            ChangeKind::Removed => {
+                format!("Se ha quitado {name}. Si fue sin querer, dime y lo vemos.")
+            }
+        };
+        self.bubble = Some(Bubble {
+            text: phrase,
+            until: now + BUBBLE_MS,
+        });
+
+        // Pedir repintado para que se vea la burbuja y el nuevo estado.
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    /// Arranca la observación de `root` y guarda el `Watcher` vivo: al
+    /// soltarlo (cerrar la app), el hilo de `watch` para.
+    ///
+    /// El callback vive en el hilo de `watch` y solo manda `WatchEvent` por
+    /// el proxy; quien decide qué se muestra sigue siendo este hilo, en
+    /// `user_event`. Un error de ruta avisa en la burbuja (§3.2); el resto
+    /// solo se anota en el log de debug (§9).
+    fn start_watcher(&mut self, root: &Path) {
+        let Some(proxy) = self.watch_proxy.clone() else {
+            ui::log("no hay proxy de eventos para el observador");
+            return;
+        };
+        let on_change = move |change: watch::Change| {
+            let _ = proxy.send_event(WatchEvent::Changed {
+                path: change.path,
+                kind: change.kind,
+            });
+        };
+        match watch::start(root, on_change) {
+            Ok(watcher) => {
+                ui::log("observador de ficheros iniciado");
+                self.watcher = Some(watcher);
+            }
+            Err(error) => match error {
+                // Ruta no válida: frase en burbuja (decisión tomada: sin diálogo).
+                watch::WatchError::RootInvalid(_) => {
+                    let now = Instant::now();
+                    self.bubble = Some(Bubble {
+                        text: ROOT_LOST_PHRASE.to_string(),
+                        until: now + BUBBLE_MS,
+                    });
+                }
+                other => ui::log(&format!("no se pudo iniciar el observador: {other:?}")),
+            },
+        }
+    }
+
     /// Guarda posición y rotación de saludos en `state.json` (si es posible).
     /// Se llama al cerrar: así la próxima vez arranca donde la dejó el dueño
     /// y saluda con la frase que TOCA (sin esto, cada arranque repetiría la
@@ -249,8 +389,8 @@ impl Default for App {
 // `ApplicationHandler` es el contrato de winit: el bucle de eventos llama a
 // estos métodos en momentos concretos. Solo `resumed` es obligatorio; el resto
 // tiene implementación por defecto (vacía) y aquí sobreescribimos los que nos
-// importan.
-impl ApplicationHandler for App {
+// importan. El tipo de evento de usuario es `WatchEvent`.
+impl ApplicationHandler<WatchEvent> for App {
     /// Momento en el que ya se pueden abrir ventanas (el SO está listo).
     /// Es la señal de arranque de facto: aquí se crea todo por primera vez.
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -322,6 +462,13 @@ impl ApplicationHandler for App {
         window.request_redraw();
         self.overlay = Some(overlay);
         self.window = Some(window);
+
+        // Si se pasó --watch-root, se intenta observar esa carpeta; si no
+        // es accesible, la frase de aviso va a la burbuja y la ventana
+        // sigue abierta (§3.2).
+        if let Some(root) = self.watch_root.take() {
+            self.start_watcher(&root);
+        }
     }
 
     /// Todos los eventos de la ventana pasan por aquí (ratón, teclado, resize…).
@@ -391,6 +538,23 @@ impl ApplicationHandler for App {
                 });
             }
             _ => {} // teclado, rueda del ratón…: M1 no hace nada con ello
+        }
+    }
+
+    /// Evento enviado por el hilo del observador de ficheros: lo manda el
+    /// proxy, así que llega al hilo de winit y se procesa aquí.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: WatchEvent) {
+        match event {
+            WatchEvent::Changed { path, kind } => self.on_file_changed(&path, kind),
+            // La pérdida de la raíz en ejecución aún no se detecta (tarea
+            // siguiente); el aviso ya está contemplado.
+            WatchEvent::RootLost => {
+                let now = Instant::now();
+                self.bubble = Some(Bubble {
+                    text: ROOT_LOST_PHRASE.to_string(),
+                    until: now + BUBBLE_MS,
+                });
+            }
         }
     }
 
